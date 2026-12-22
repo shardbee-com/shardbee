@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{APP_NAME}} · Local Daemon</title>
+  <link rel="stylesheet" href="/ui/static/tokens.css">
+  <link rel="stylesheet" href="/ui/static/app.css">
+</head>
+<body>
+  <div id="app" data-app-name="{{APP_NAME}}">
+    <header class="topbar">
+      <div class="brand">
+        <svg class="brand-mark" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <polygon points="12,2 21,7 21,17 12,22 3,17 3,7" stroke="currentColor" stroke-width="2" fill="rgba(245,158,11,0.18)"/>
+          <polygon points="12,7 16.5,9.5 16.5,14.5 12,17 7.5,14.5 7.5,9.5" fill="currentColor"/>
+        </svg>
+        <span class="brand-name">{{APP_NAME}}</span>
+        <span id="daemon-pill" class="badge">Connecting</span>
+      </div>
+      <nav id="main-nav" class="nav-tabs hidden" aria-label="Primary">
+        <button type="button" class="nav-tab active" data-view="overview">Overview</button>
+        <button type="button" class="nav-tab" data-view="swarms">Swarms &amp; Shards</button>
+        <button type="button" class="nav-tab" data-view="adopt">Adopt HF Cache</button>
+        <button type="button" class="nav-tab" data-view="models">Local Index</button>
+        <button type="button" class="nav-tab" data-view="bounties">Bounties &amp; Payouts</button>
+      </nav>
+      <div id="topbar-actions" class="topbar-controls hidden">
+        <button type="button" id="btn-pause" class="btn btn-sm">Pause</button>
+        <button type="button" id="btn-refresh" class="btn btn-sm">Refresh</button>
+        <button type="button" id="btn-logout" class="btn btn-sm">Sign out</button>
+      </div>
+    </header>
+
+    <main class="container">
+      <section id="locked-view" class="card locked-card hidden">
+        <div class="card-header">
+          <h1 class="card-title">Local Session Required</h1>
+          <span class="badge badge-amber">Loopback Only</span>
+        </div>
+        <p id="locked-msg" class="muted">
+          Open the local Web UI with a single-use bootstrap link minted by the CLI. The daemon control token never enters browser memory.
+        </p>
+        <div class="code-block"><pre id="locked-cli-cmd"></pre></div>
+        <p class="subtle" id="locked-ssh-note"></p>
+      </section>
+
+      <section id="view-overview" class="view-section hidden"></section>
+      <section id="view-swarms" class="view-section hidden"></section>
+      <section id="view-adopt" class="view-section hidden"></section>
+      <section id="view-models" class="view-section hidden"></section>
+      <section id="view-bounties" class="view-section hidden"></section>
+    </main>
+
+    <dialog id="remove-dialog" class="sb-dialog">
+      <h2 class="card-title">Remove Tracked Release</h2>
+      <p id="remove-target" class="mono muted"></p>
+      <div id="remove-notice" class="banner banner-warn"></div>
+      <div class="dialog-actions">
+        <button type="button" id="remove-cancel" class="btn">Cancel</button>
+        <button type="button" id="remove-confirm" class="btn btn-danger">Remove Release</button>
+      </div>
+    </dialog>
+
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+  </div>
+  <script src="/ui/static/app.js"></script>
+</body>
+</html>

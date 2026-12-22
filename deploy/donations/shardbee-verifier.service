@@ -1,0 +1,36 @@
+[Unit]
+Description=ShardBee Public Escrow Verifier (2-of-3)
+After=network-online.target local-fs.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=shardbee
+Group=shardbee
+StateDirectory=shardbee-verifier
+StateDirectoryMode=0750
+Environment=SHARDBEE_HOME=/var/lib/shardbee-verifier
+# Provide SHARDBEE_RPC_BASE, SHARDBEE_RPC_ARBITRUM, SHARDBEE_RPC_POLYGON,
+# SHARDBEE_BT_OUTGOING, SHARDBEE_CATALOG_URL (for non-inline .torrent fetch when no local
+# blob dir is mounted), and optional SHARDBEE_FORBIDDEN_BT_IPS in a mode-0600 env file.
+EnvironmentFile=/etc/shardbee/verifier.env
+ExecStart=/usr/local/bin/shardbee-donations verify \
+  --state-dir /var/lib/shardbee-verifier \
+  --key-file /etc/shardbee/verifier.nsec \
+  --evm-key-file /etc/shardbee/verifier_evm.key \
+  --require-bt-outgoing
+KillSignal=SIGINT
+TimeoutStopSec=60
+Restart=on-failure
+RestartSec=15
+
+# Sandboxing: dedicated unprivileged service with strict filesystem boundaries.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/shardbee-verifier
+ReadOnlyPaths=/etc/shardbee
+
+[Install]
+WantedBy=multi-user.target

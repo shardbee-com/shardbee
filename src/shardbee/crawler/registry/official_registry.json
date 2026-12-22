@@ -1,0 +1,187 @@
+{
+  "version": 1,
+  "description": "Catalog-owned registry of verified safe open-weights official BitTorrent v1 magnet releases. Legacy PyTorch .pth pickle drops (e.g., mistral-7B-v0.1, mixtral-8x7b-32kseqlen) are intentionally excluded.",
+  "entries": [
+    {
+      "btih": "11f2d1ca613ccf5a5c60104db9f3babdfa2e6003",
+      "creator": "Mistral AI",
+      "repo": "mistralai/Mistral-Small-3-Instruct",
+      "license": "Apache-2.0",
+      "source_url": "https://mistral.ai/news/mistral-small-3/",
+      "summary": "Official Mistral AI Mistral-Small-3-Instruct open-weights release (24B parameters, Apache-2.0, safetensors) distributed via official BitTorrent magnet.",
+      "trackers": [
+        "https://tracker.shardbee.com/announce",
+        "udp://tracker.opentrackr.org:1337/announce",
+        "udp://open.demonii.com:1337/announce"
+      ]
+    },
+    {
+      "btih": "9238b09245d0d8cd915be09927769d5f7584c1c9",
+      "creator": "Mistral AI",
+      "repo": "mistralai/Mixtral-8x22B-v0.1",
+      "license": "Apache-2.0",
+      "source_url": "https://mistral.ai/news/mixtral-8x22b/",
+      "summary": "Official Mistral AI Mixtral-8x22B-v0.1 open-weights sparse MoE release (141B parameters, Apache-2.0, safetensors) distributed via official BitTorrent magnet.",
+      "trackers": [
+        "https://tracker.shardbee.com/announce",
+        "udp://tracker.opentrackr.org:1337/announce",
+        "udp://open.demonii.com:1337/announce"
+      ]
+    },
+    {
+      "btih": "2300356313d680587c85537f8f58f04e8ef73f67",
+      "creator": "Mistral AI",
+      "repo": "mistralai/NemoChonk-2026-Nano",
+      "license": "MiSTRAL 5 MEOW",
+      "trackers": [
+        "https://tracker.shardbee.com/announce",
+        "udp://tracker.opentrackr.org:1337/announce",
+        "udp://open.demonii.com:1337/announce"
+      ],
+      "source_url": "https://x.com/MistralAI/status/2133584867233268201",
+      "files": [
+        {
+          "path": "NemoChonk.2026.Nano.95BA7B.MXFP4-MiSTRAL.nfo",
+          "size": 5065,
+          "role": "doc"
+        },
+        {
+          "path": "consolidated-00001-of-00004.safetensors",
+          "size": 19998636842,
+          "role": "weights"
+        },
+        {
+          "path": "consolidated-00002-of-00004.safetensors",
+          "size": 19978548978,
+          "role": "weights"
+        },
+        {
+          "path": "consolidated-00003-of-00004.safetensors",
+          "size": 19998712196,
+          "role": "weights"
+        },
+        {
+          "path": "consolidated-00004-of-00004.safetensors",
+          "size": 3314684526,
+          "role": "weights"
+        },
+        {
+          "path": "consolidated.safetensors.index.json",
+          "size": 5169469,
+          "role": "config"
+        },
+        {
+          "path": "params.json",
+          "size": 3908,
+          "role": "config"
+        },
+        {
+          "path": "tekken.json",
+          "size": 33528416,
+          "role": "config"
+        }
+      ],
+      "summary": "Official Mistral AI x NVIDIA NemoChonk 2026 Nano open-weights release (95B total / 7B active, MXFP4 safetensors, 1M context, text + vision) distributed via the official BitTorrent magnet, unmodified (includes the release .nfo)."
+    },
+    {
+      "btih": "6153747d7ba8e83649c1081cbfb348b89845b6cf",
+      "creator": "Mistral AI",
+      "repo": "mistralai/NemoChonk-2026-Flash",
+      "license": "MiSTRAL 5 MEOW",
+      "trackers": [
+        "https://tracker.shardbee.com/announce",
+        "udp://tracker.opentrackr.org:1337/announce",
+        "udp://open.demonii.com:1337/announce"
+      ],
+      "source_url": "https://x.com/MistralAI/status/2133584867233268201",
+      "files": [
+        {
+          "path": "NemoChonk.2026.Flash.422BA24B.MXFP4-MiSTRAL.nfo",
+          "size": 5065,
+          "role": "doc"
+        },
+        {
+          "path": "consolidated-00001-of-00013.safetensors",
+          "size": 19994874132,
+          "role": "weights"
+        },
+        {
+          "path": "consolidated-00002-of-00013.safetensors",
+          "size": 19999163386,
+          "role": "weights"
+        },
+        {
+          "path": "consolidated-00003-of-00013.safetensors",
+          "size": 19995240146,
+          "role": "weights"
+        },
+        {
+          "path": "consolidated-00004-of-00013.safetensors",
+          "size": 19996607192,
+          "role": "weights"
+        },
+        {
+          "path": "consolidated-00005-of-00013.safetensors",
+          "size": 19999163394,
+          "role": "weights"
+        },
+        {
+          "path": "consolidated-00006-of-00013.safetensors",
+          "size": 19998591736,
+          "role": "weights"
+        },
+        {
+          "path": "consolidated-00007-of-00013.safetensors",
+          "size": 19996606784,
+          "role": "weights"
+        },
+        {
+          "path": "consolidated-00008-of-00013.safetensors",
+          "size": 19996607224,
+          "role": "weights"
+        },
+        {
+          "path": "consolidated-00009-of-00013.safetensors",
+          "size": 19994619376,
+          "role": "weights"
+        },
+        {
+          "path": "consolidated-00010-of-00013.safetensors",
+          "size": 19999899902,
+          "role": "weights"
+        },
+        {
+          "path": "consolidated-00011-of-00013.safetensors",
+          "size": 19996607192,
+          "role": "weights"
+        },
+        {
+          "path": "consolidated-00012-of-00013.safetensors",
+          "size": 19997794772,
+          "role": "weights"
+        },
+        {
+          "path": "consolidated-00013-of-00013.safetensors",
+          "size": 18300255634,
+          "role": "weights"
+        },
+        {
+          "path": "consolidated.safetensors.index.json",
+          "size": 6574724,
+          "role": "config"
+        },
+        {
+          "path": "params.json",
+          "size": 3619,
+          "role": "config"
+        },
+        {
+          "path": "tekken.json",
+          "size": 33528416,
+          "role": "config"
+        }
+      ],
+      "summary": "Official Mistral AI x NVIDIA NemoChonk 2026 Flash open-weights release (422B total / 24B active, MXFP4 safetensors, 1M context, text + vision) distributed via the official BitTorrent magnet, unmodified (includes the release .nfo)."
+    }
+  ]
+}

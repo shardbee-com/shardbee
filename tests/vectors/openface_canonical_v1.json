@@ -1,0 +1,343 @@
+{
+  "content_recipe": "byte[j] = (j*7 + seed) % 256",
+  "fixtures": [
+    {
+      "id": "single_small",
+      "repo_id": "acme/tiny",
+      "revision": "0123456789abcdef0123456789abcdef01234567",
+      "files": [
+        {
+          "path": "config.json",
+          "size": 100,
+          "seed": 1
+        }
+      ],
+      "name": "acme--tiny@0123456789ab",
+      "piece_length": 262144,
+      "total_bytes": 100,
+      "infohash_v1": "7b63b54f295543136fbffc7b29a98132080bf5d7",
+      "infohash_v2": "443967642055c5e62d128ae250b550d007464008d5f7bd09cd5d296b83f452a5",
+      "torrent_b64": "ZDg6YW5ub3VuY2UzOTp1ZHA6Ly90cmFja2VyLm9wZW5mYWNlLmNvOjY5NjkvYW5ub3VuY2UxMzphbm5vdW5jZS1saXN0bGwzOTp1ZHA6Ly90cmFja2VyLm9wZW5mYWNlLmNvOjY5NjkvYW5ub3VuY2VlbDQyOnVkcDovL3RyYWNrZXIub3BlbnRyYWNrci5vcmc6MTMzNy9hbm5vdW5jZWVsMzM6dWRwOi8vb3Blbi5zdGVhbHRoLnNpOjgwL2Fubm91bmNlZWw0MTp1ZHA6Ly90cmFja2VyLnRvcnJlbnQuZXUub3JnOjQ1MS9hbm5vdW5jZWVsMzc6dWRwOi8vZXhvZHVzLmRlc3luYy5jb206Njk2OS9hbm5vdW5jZWVlMTA6Y3JlYXRlZCBieTM0Om9wZW5mYWNlLzEuMCAoaHR0cHM6Ly9vcGVuZmFjZS5jbykxMzpjcmVhdGlvbiBkYXRlaTBlNDppbmZvZDk6ZmlsZSB0cmVlZDExOmNvbmZpZy5qc29uZDA6ZDY6bGVuZ3RoaTEwMGUxMTpwaWVjZXMgcm9vdDMyOkMDoNsIBWV/lIlsvnBxIoTdPXSxMkqStne3krY7XXU4ZWVlNTpmaWxlc2xkNjpsZW5ndGhpMTAwZTQ6cGF0aGwxMTpjb25maWcuanNvbmVlZTEyOm1ldGEgdmVyc2lvbmkyZTQ6bmFtZTIzOmFjbWUtLXRpbnlAMDEyMzQ1Njc4OWFiMTI6cGllY2UgbGVuZ3RoaTI2MjE0NGU2OnBpZWNlczIwOj9x3Nv2vJaShWfe8F7Z6njBXwYiZTEyOnBpZWNlIGxheWVyc2RlZQ==",
+      "packed_files": [
+        {
+          "Path": "config.json",
+          "SizeBytes": 100,
+          "SHA256Hex": "4303a0db0805657f94896cbe70712284dd3d74b1324a92b677b792b63b5d7538",
+          "PiecesRootHex": "4303a0db0805657f94896cbe70712284dd3d74b1324a92b677b792b63b5d7538"
+        }
+      ]
+    },
+    {
+      "id": "exact_piece_boundary",
+      "repo_id": "acme/boundary",
+      "revision": "0123456789abcdef0123456789abcdef01234567",
+      "files": [
+        {
+          "path": "a.safetensors",
+          "size": 262144,
+          "seed": 2
+        },
+        {
+          "path": "config.json",
+          "size": 700,
+          "seed": 3
+        }
+      ],
+      "name": "acme--boundary@0123456789ab",
+      "piece_length": 262144,
+      "total_bytes": 262844,
+      "infohash_v1": "4af84244c917e3857a2c5ff12c75daac310897db",
+      "infohash_v2": "8625f2a86cbf81d862396809fa9799c4ea73107c7efca95e4419fc0b2fe32831",
+      "torrent_b64": "ZDg6YW5ub3VuY2UzOTp1ZHA6Ly90cmFja2VyLm9wZW5mYWNlLmNvOjY5NjkvYW5ub3VuY2UxMzphbm5vdW5jZS1saXN0bGwzOTp1ZHA6Ly90cmFja2VyLm9wZW5mYWNlLmNvOjY5NjkvYW5ub3VuY2VlbDQyOnVkcDovL3RyYWNrZXIub3BlbnRyYWNrci5vcmc6MTMzNy9hbm5vdW5jZWVsMzM6dWRwOi8vb3Blbi5zdGVhbHRoLnNpOjgwL2Fubm91bmNlZWw0MTp1ZHA6Ly90cmFja2VyLnRvcnJlbnQuZXUub3JnOjQ1MS9hbm5vdW5jZWVsMzc6dWRwOi8vZXhvZHVzLmRlc3luYy5jb206Njk2OS9hbm5vdW5jZWVlMTA6Y3JlYXRlZCBieTM0Om9wZW5mYWNlLzEuMCAoaHR0cHM6Ly9vcGVuZmFjZS5jbykxMzpjcmVhdGlvbiBkYXRlaTBlNDppbmZvZDk6ZmlsZSB0cmVlZDEzOmEuc2FmZXRlbnNvcnNkMDpkNjpsZW5ndGhpMjYyMTQ0ZTExOnBpZWNlcyByb290MzI6WsOHaj3KXuxEloL5admGCLFeW3xOpT85eA6cM+mQkX9lZTExOmNvbmZpZy5qc29uZDA6ZDY6bGVuZ3RoaTcwMGUxMTpwaWVjZXMgcm9vdDMyOlTk+0+bobtteuRCAlrRK4okkSF7JQjQOhqgkyPLUpfPZWVlNTpmaWxlc2xkNjpsZW5ndGhpMjYyMTQ0ZTQ6cGF0aGwxMzphLnNhZmV0ZW5zb3JzZWVkNjpsZW5ndGhpNzAwZTQ6cGF0aGwxMTpjb25maWcuanNvbmVlZTEyOm1ldGEgdmVyc2lvbmkyZTQ6bmFtZTI3OmFjbWUtLWJvdW5kYXJ5QDAxMjM0NTY3ODlhYjEyOnBpZWNlIGxlbmd0aGkyNjIxNDRlNjpwaWVjZXM0MDrvtU+g7nA2Lao9d2kcHhmKN8gZCA+vB7Z6d6b4EQPiqtmBVixCpr9MZTEyOnBpZWNlIGxheWVyc2RlZQ==",
+      "packed_files": [
+        {
+          "Path": "a.safetensors",
+          "SizeBytes": 262144,
+          "SHA256Hex": "53abd8f9cd599b6f1fca0f37d6ba04c7dda515189caf660c10e587fbc07e2064",
+          "PiecesRootHex": "5ac3876a3dca5eec449682f969d98608b15e5b7c4ea53f39780e9c33e990917f"
+        },
+        {
+          "Path": "config.json",
+          "SizeBytes": 700,
+          "SHA256Hex": "54e4fb4f9ba1bb6d7ae442025ad12b8a2491217b2508d03a1aa09323cb5297cf",
+          "PiecesRootHex": "54e4fb4f9ba1bb6d7ae442025ad12b8a2491217b2508d03a1aa09323cb5297cf"
+        }
+      ]
+    },
+    {
+      "id": "trailing_empty",
+      "repo_id": "acme/empty",
+      "revision": "0123456789abcdef0123456789abcdef01234567",
+      "files": [
+        {
+          "path": "a.safetensors",
+          "size": 300000,
+          "seed": 4
+        },
+        {
+          "path": "b.json",
+          "size": 500,
+          "seed": 5
+        },
+        {
+          "path": "z_empty.txt",
+          "size": 0,
+          "seed": 0
+        }
+      ],
+      "name": "acme--empty@0123456789ab",
+      "piece_length": 262144,
+      "total_bytes": 300500,
+      "infohash_v1": "7859caf1977bd284aaf817ff9aef0219cc125c74",
+      "infohash_v2": "4aac624a9db8ac4e1e016d688c8ce9ee97f11ce9437bb7431c4f6a8a9bf7d48d",
+      "torrent_b64": "ZDg6YW5ub3VuY2UzOTp1ZHA6Ly90cmFja2VyLm9wZW5mYWNlLmNvOjY5NjkvYW5ub3VuY2UxMzphbm5vdW5jZS1saXN0bGwzOTp1ZHA6Ly90cmFja2VyLm9wZW5mYWNlLmNvOjY5NjkvYW5ub3VuY2VlbDQyOnVkcDovL3RyYWNrZXIub3BlbnRyYWNrci5vcmc6MTMzNy9hbm5vdW5jZWVsMzM6dWRwOi8vb3Blbi5zdGVhbHRoLnNpOjgwL2Fubm91bmNlZWw0MTp1ZHA6Ly90cmFja2VyLnRvcnJlbnQuZXUub3JnOjQ1MS9hbm5vdW5jZWVsMzc6dWRwOi8vZXhvZHVzLmRlc3luYy5jb206Njk2OS9hbm5vdW5jZWVlMTA6Y3JlYXRlZCBieTM0Om9wZW5mYWNlLzEuMCAoaHR0cHM6Ly9vcGVuZmFjZS5jbykxMzpjcmVhdGlvbiBkYXRlaTBlNDppbmZvZDk6ZmlsZSB0cmVlZDEzOmEuc2FmZXRlbnNvcnNkMDpkNjpsZW5ndGhpMzAwMDAwZTExOnBpZWNlcyByb290MzI6FTc8m4qFm4dxB4gdsQFyrABW/kuYXJyf55WdMQ79xq1lZTY6Yi5qc29uZDA6ZDY6bGVuZ3RoaTUwMGUxMTpwaWVjZXMgcm9vdDMyOg91FywjxBtsIWAk7XgRi+Ebp8wGa2mloKZKLOAoERtWZWUxMTp6X2VtcHR5LnR4dGQwOmQ2Omxlbmd0aGkwZWVlZTU6ZmlsZXNsZDY6bGVuZ3RoaTMwMDAwMGU0OnBhdGhsMTM6YS5zYWZldGVuc29yc2VlZDQ6YXR0cjE6cDY6bGVuZ3RoaTIyNDI4OGU0OnBhdGhsNDoucGFkNjoyMjQyODhlZWQ2Omxlbmd0aGk1MDBlNDpwYXRobDY6Yi5qc29uZWVkNjpsZW5ndGhpMGU0OnBhdGhsMTE6el9lbXB0eS50eHRlZWUxMjptZXRhIHZlcnNpb25pMmU0Om5hbWUyNDphY21lLS1lbXB0eUAwMTIzNDU2Nzg5YWIxMjpwaWVjZSBsZW5ndGhpMjYyMTQ0ZTY6cGllY2VzNjA6veDz9kjpqxPWLHZ0WZjASSTyFDPFt/dLBA4EBhzE674TqrF14FGqIzYgV8u4gFSKiWIWYuUvHuzs+6AWZTEyOnBpZWNlIGxheWVyc2QzMjoVNzybioWbh3EHiB2xAXKsAFb+S5hcnJ/nlZ0xDv3GrTY0OpGyY8OSWx4zmjB7+AkOJauCg4zuxoMZ+H3mgDkyUozTZEkB5eGr2u1hCX0Kt8eXm7lWBl6+VrN6WKTIyhNLc/RlZQ==",
+      "packed_files": [
+        {
+          "Path": "a.safetensors",
+          "SizeBytes": 300000,
+          "SHA256Hex": "2a3b5256e6cf22bc98cf7eb2b173f01038a6ace283086e4b74a4217c95462356",
+          "PiecesRootHex": "15373c9b8a859b877107881db10172ac0056fe4b985c9c9fe7959d310efdc6ad"
+        },
+        {
+          "Path": "b.json",
+          "SizeBytes": 500,
+          "SHA256Hex": "0f75172c23c41b6c216024ed78118be11ba7cc066b69a5a0a64a2ce028111b56",
+          "PiecesRootHex": "0f75172c23c41b6c216024ed78118be11ba7cc066b69a5a0a64a2ce028111b56"
+        },
+        {
+          "Path": "z_empty.txt",
+          "SizeBytes": 0,
+          "SHA256Hex": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "PiecesRootHex": ""
+        }
+      ]
+    },
+    {
+      "id": "repeated_pads",
+      "repo_id": "acme/pads",
+      "revision": "0123456789abcdef0123456789abcdef01234567",
+      "files": [
+        {
+          "path": "a.json",
+          "size": 1000,
+          "seed": 6
+        },
+        {
+          "path": "b.json",
+          "size": 1000,
+          "seed": 7
+        },
+        {
+          "path": "c.json",
+          "size": 3000,
+          "seed": 8
+        },
+        {
+          "path": "d.json",
+          "size": 10,
+          "seed": 9
+        }
+      ],
+      "name": "acme--pads@0123456789ab",
+      "piece_length": 262144,
+      "total_bytes": 5010,
+      "infohash_v1": "27ff90e434c8276f8a8c1d4030ba29826dc67831",
+      "infohash_v2": "8419c2d4674d8c6b0f36abab506a71636f60e88aa589c1930f278ed4a6237b13",
+      "torrent_b64": "ZDg6YW5ub3VuY2UzOTp1ZHA6Ly90cmFja2VyLm9wZW5mYWNlLmNvOjY5NjkvYW5ub3VuY2UxMzphbm5vdW5jZS1saXN0bGwzOTp1ZHA6Ly90cmFja2VyLm9wZW5mYWNlLmNvOjY5NjkvYW5ub3VuY2VlbDQyOnVkcDovL3RyYWNrZXIub3BlbnRyYWNrci5vcmc6MTMzNy9hbm5vdW5jZWVsMzM6dWRwOi8vb3Blbi5zdGVhbHRoLnNpOjgwL2Fubm91bmNlZWw0MTp1ZHA6Ly90cmFja2VyLnRvcnJlbnQuZXUub3JnOjQ1MS9hbm5vdW5jZWVsMzc6dWRwOi8vZXhvZHVzLmRlc3luYy5jb206Njk2OS9hbm5vdW5jZWVlMTA6Y3JlYXRlZCBieTM0Om9wZW5mYWNlLzEuMCAoaHR0cHM6Ly9vcGVuZmFjZS5jbykxMzpjcmVhdGlvbiBkYXRlaTBlNDppbmZvZDk6ZmlsZSB0cmVlZDY6YS5qc29uZDA6ZDY6bGVuZ3RoaTEwMDBlMTE6cGllY2VzIHJvb3QzMjrZSIw8T+pa4VZJ7dG6XDItvVol0ajiJPhOsG6svnqAmGVlNjpiLmpzb25kMDpkNjpsZW5ndGhpMTAwMGUxMTpwaWVjZXMgcm9vdDMyOgrLyEIO/3cWldSjGkeLjxYn1U+HGKppBM1Ildfrkre3ZWU2OmMuanNvbmQwOmQ2Omxlbmd0aGkzMDAwZTExOnBpZWNlcyByb290MzI69yt0Qr1Iu1w4vALZJTqbIjhp/Lz6IuVGmCf3kVB7zcBlZTY6ZC5qc29uZDA6ZDY6bGVuZ3RoaTEwZTExOnBpZWNlcyByb290MzI6DWvnj9zlFNxRipFg+IDijDe5zXkvs5diBkyorsJwinJlZWU1OmZpbGVzbGQ2Omxlbmd0aGkxMDAwZTQ6cGF0aGw2OmEuanNvbmVlZDQ6YXR0cjE6cDY6bGVuZ3RoaTI2MTE0NGU0OnBhdGhsNDoucGFkNjoyNjExNDRlZWQ2Omxlbmd0aGkxMDAwZTQ6cGF0aGw2OmIuanNvbmVlZDQ6YXR0cjE6cDY6bGVuZ3RoaTI2MTE0NGU0OnBhdGhsNDoucGFkNjoyNjExNDRlZWQ2Omxlbmd0aGkzMDAwZTQ6cGF0aGw2OmMuanNvbmVlZDQ6YXR0cjE6cDY6bGVuZ3RoaTI1OTE0NGU0OnBhdGhsNDoucGFkNjoyNTkxNDRlZWQ2Omxlbmd0aGkxMGU0OnBhdGhsNjpkLmpzb25lZWUxMjptZXRhIHZlcnNpb25pMmU0Om5hbWUyMzphY21lLS1wYWRzQDAxMjM0NTY3ODlhYjEyOnBpZWNlIGxlbmd0aGkyNjIxNDRlNjpwaWVjZXM4MDp6KsjpjVZd1ZyNdlWIseSiA/mFMSq5OXKPM1ggIoYkuTyPEcWjaZhj48bXeitaLQZAvQCdb5ewHoE3AcTTW8MqRPpEkMFGsNDTJR68SqVHG2UxMjpwaWVjZSBsYXllcnNkZWU=",
+      "packed_files": [
+        {
+          "Path": "a.json",
+          "SizeBytes": 1000,
+          "SHA256Hex": "d9488c3c4fea5ae15649edd1ba5c322dbd5a25d1a8e224f84eb06eacbe7a8098",
+          "PiecesRootHex": "d9488c3c4fea5ae15649edd1ba5c322dbd5a25d1a8e224f84eb06eacbe7a8098"
+        },
+        {
+          "Path": "b.json",
+          "SizeBytes": 1000,
+          "SHA256Hex": "0acbc8420eff771695d4a31a478b8f1627d54f8718aa6904cd4895d7eb92b7b7",
+          "PiecesRootHex": "0acbc8420eff771695d4a31a478b8f1627d54f8718aa6904cd4895d7eb92b7b7"
+        },
+        {
+          "Path": "c.json",
+          "SizeBytes": 3000,
+          "SHA256Hex": "f72b7442bd48bb5c38bc02d9253a9b223869fcbcfa22e5469827f791507bcdc0",
+          "PiecesRootHex": "f72b7442bd48bb5c38bc02d9253a9b223869fcbcfa22e5469827f791507bcdc0"
+        },
+        {
+          "Path": "d.json",
+          "SizeBytes": 10,
+          "SHA256Hex": "0d6be78fdce514dc518a9160f880e28c37b9cd792fb39762064ca8aec2708a72",
+          "PiecesRootHex": "0d6be78fdce514dc518a9160f880e28c37b9cd792fb39762064ca8aec2708a72"
+        }
+      ]
+    },
+    {
+      "id": "multi_piece_mixed",
+      "repo_id": "acme/mixed",
+      "revision": "0123456789abcdef0123456789abcdef01234567",
+      "files": [
+        {
+          "path": ".gitattributes",
+          "size": 20,
+          "seed": 10
+        },
+        {
+          "path": "README.md",
+          "size": 400,
+          "seed": 11
+        },
+        {
+          "path": "config.json",
+          "size": 50,
+          "seed": 12
+        },
+        {
+          "path": "model.safetensors",
+          "size": 1000000,
+          "seed": 13
+        },
+        {
+          "path": "pytorch_model.bin",
+          "size": 70000,
+          "seed": 14
+        },
+        {
+          "path": "tokenizer.json",
+          "size": 3000,
+          "seed": 15
+        }
+      ],
+      "name": "acme--mixed@0123456789ab",
+      "piece_length": 262144,
+      "total_bytes": 1073470,
+      "infohash_v1": "662660325ea1e18fc88d74fcdc729f0869056ac5",
+      "infohash_v2": "11104e27af3e99cba2c074fa9bfa484401229fb3248f0d2ecec20430c4e25213",
+      "torrent_b64": "ZDg6YW5ub3VuY2UzOTp1ZHA6Ly90cmFja2VyLm9wZW5mYWNlLmNvOjY5NjkvYW5ub3VuY2UxMzphbm5vdW5jZS1saXN0bGwzOTp1ZHA6Ly90cmFja2VyLm9wZW5mYWNlLmNvOjY5NjkvYW5ub3VuY2VlbDQyOnVkcDovL3RyYWNrZXIub3BlbnRyYWNrci5vcmc6MTMzNy9hbm5vdW5jZWVsMzM6dWRwOi8vb3Blbi5zdGVhbHRoLnNpOjgwL2Fubm91bmNlZWw0MTp1ZHA6Ly90cmFja2VyLnRvcnJlbnQuZXUub3JnOjQ1MS9hbm5vdW5jZWVsMzc6dWRwOi8vZXhvZHVzLmRlc3luYy5jb206Njk2OS9hbm5vdW5jZWVlMTA6Y3JlYXRlZCBieTM0Om9wZW5mYWNlLzEuMCAoaHR0cHM6Ly9vcGVuZmFjZS5jbykxMzpjcmVhdGlvbiBkYXRlaTBlNDppbmZvZDk6ZmlsZSB0cmVlZDE0Oi5naXRhdHRyaWJ1dGVzZDA6ZDY6bGVuZ3RoaTIwZTExOnBpZWNlcyByb290MzI6LWTp1Mp7XVKZ/zfjU8VKH6kzDDzj3JDnjvHqliC6Rz1lZTk6UkVBRE1FLm1kZDA6ZDY6bGVuZ3RoaTQwMGUxMTpwaWVjZXMgcm9vdDMyOl8RMBn0niMevzr/88MsNQbxSk0tJ1NR17uKnxkI7CeyZWUxMTpjb25maWcuanNvbmQwOmQ2Omxlbmd0aGk1MGUxMTpwaWVjZXMgcm9vdDMyOn+xl1l1dWDldcYl73pUErZmZOpT4jZ+r7USDSTvP5L+ZWUxNzptb2RlbC5zYWZldGVuc29yc2QwOmQ2Omxlbmd0aGkxMDAwMDAwZTExOnBpZWNlcyByb290MzI6ZaDPY/nFS/HorhvAvhUHnfkS6on3WgWWk2XbNvJak1ZlZTE3OnB5dG9yY2hfbW9kZWwuYmluZDA6ZDY6bGVuZ3RoaTcwMDAwZTExOnBpZWNlcyByb290MzI6RLKAKJGjxEDYEMGN5gpW/eKmVdxhWSHrBbkyd0CiaF1lZTE0OnRva2VuaXplci5qc29uZDA6ZDY6bGVuZ3RoaTMwMDBlMTE6cGllY2VzIHJvb3QzMjrenQ9NtYScr93oiB3acAGolXGprtN3sGEGySdK535uSWVlZTU6ZmlsZXNsZDY6bGVuZ3RoaTIwZTQ6cGF0aGwxNDouZ2l0YXR0cmlidXRlc2VlZDQ6YXR0cjE6cDY6bGVuZ3RoaTI2MjEyNGU0OnBhdGhsNDoucGFkNjoyNjIxMjRlZWQ2Omxlbmd0aGk0MDBlNDpwYXRobDk6UkVBRE1FLm1kZWVkNDphdHRyMTpwNjpsZW5ndGhpMjYxNzQ0ZTQ6cGF0aGw0Oi5wYWQ2OjI2MTc0NGVlZDY6bGVuZ3RoaTUwZTQ6cGF0aGwxMTpjb25maWcuanNvbmVlZDQ6YXR0cjE6cDY6bGVuZ3RoaTI2MjA5NGU0OnBhdGhsNDoucGFkNjoyNjIwOTRlZWQ2Omxlbmd0aGkxMDAwMDAwZTQ6cGF0aGwxNzptb2RlbC5zYWZldGVuc29yc2VlZDQ6YXR0cjE6cDY6bGVuZ3RoaTQ4NTc2ZTQ6cGF0aGw0Oi5wYWQ1OjQ4NTc2ZWVkNjpsZW5ndGhpNzAwMDBlNDpwYXRobDE3OnB5dG9yY2hfbW9kZWwuYmluZWVkNDphdHRyMTpwNjpsZW5ndGhpMTkyMTQ0ZTQ6cGF0aGw0Oi5wYWQ2OjE5MjE0NGVlZDY6bGVuZ3RoaTMwMDBlNDpwYXRobDE0OnRva2VuaXplci5qc29uZWVlMTI6bWV0YSB2ZXJzaW9uaTJlNDpuYW1lMjQ6YWNtZS0tbWl4ZWRAMDEyMzQ1Njc4OWFiMTI6cGllY2UgbGVuZ3RoaTI2MjE0NGU2OnBpZWNlczE4MDrBV9hSOueXe9PyebU6BXfVzaydGPPF6D2itVaTq9mAHuaVdwcJ1GqNMKf70dy+WM+mZ5kf1TvZ6eG26WTqtBQN8HNIT76YdASSdVUZbstx7eq0FA3wc0hPvph0BJJ1VRluy3Ht6rQUDfBzSE++mHQEknVVGW7Lce1xR9fe0gZP4PQuDtBXMORT+PO9f+68tufN4WnCUhWhehac9TMUIXQWWhJFUPwTh8f7L8pvwxQnQx9iACRlMTI6cGllY2UgbGF5ZXJzZDMyOmWgz2P5xUvx6K4bwL4VB535EuqJ91oFlpNl2zbyWpNWMTI4OiCMb+hxekJWIDaHcYtjdrgd8ROK6GlgXCS1IojABWHhIIxv6HF6QlYgNodxi2N2uB3xE4roaWBcJLUiiMAFYeEgjG/ocXpCViA2h3GLY3a4HfETiuhpYFwktSKIwAVh4SB8VRrYLxNdgt+ibAeAp3hzV6ABPndRZnyBz+kbdid/ZWU=",
+      "packed_files": [
+        {
+          "Path": ".gitattributes",
+          "SizeBytes": 20,
+          "SHA256Hex": "2d64e9d4ca7b5d5299ff37e353c54a1fa9330c3ce3dc90e78ef1ea9620ba473d",
+          "PiecesRootHex": "2d64e9d4ca7b5d5299ff37e353c54a1fa9330c3ce3dc90e78ef1ea9620ba473d"
+        },
+        {
+          "Path": "README.md",
+          "SizeBytes": 400,
+          "SHA256Hex": "5f113019f49e231ebf3afff3c32c3506f14a4d2d275351d7bb8a9f1908ec27b2",
+          "PiecesRootHex": "5f113019f49e231ebf3afff3c32c3506f14a4d2d275351d7bb8a9f1908ec27b2"
+        },
+        {
+          "Path": "config.json",
+          "SizeBytes": 50,
+          "SHA256Hex": "7fb19759757560e575c625ef7a5412b66664ea53e2367eafb5120d24ef3f92fe",
+          "PiecesRootHex": "7fb19759757560e575c625ef7a5412b66664ea53e2367eafb5120d24ef3f92fe"
+        },
+        {
+          "Path": "model.safetensors",
+          "SizeBytes": 1000000,
+          "SHA256Hex": "770db1608dbfa0104cdfd57599431f974870e8e383162dbb9f8eb143dc080581",
+          "PiecesRootHex": "65a0cf63f9c54bf1e8ae1bc0be15079df912ea89f75a05969365db36f25a9356"
+        },
+        {
+          "Path": "pytorch_model.bin",
+          "SizeBytes": 70000,
+          "SHA256Hex": "3c75a62193c0c86a885c99eb5484534266c44da259fb3d355352030dbcbc4d47",
+          "PiecesRootHex": "44b2802891a3c440d810c18de60a56fde2a655dc615921eb05b9327740a2685d"
+        },
+        {
+          "Path": "tokenizer.json",
+          "SizeBytes": 3000,
+          "SHA256Hex": "de9d0f4db5849cafdde8881dda7001a89571a9aed377b06106c9274ae77e6e49",
+          "PiecesRootHex": "de9d0f4db5849cafdde8881dda7001a89571a9aed377b06106c9274ae77e6e49"
+        }
+      ]
+    },
+    {
+      "id": "order_conflict",
+      "repo_id": "acme/order",
+      "revision": "0123456789abcdef0123456789abcdef01234567",
+      "files": [
+        {
+          "path": "tokenizer.json",
+          "size": 100,
+          "seed": 16
+        },
+        {
+          "path": "tokenizer/sub.json",
+          "size": 100,
+          "seed": 17
+        }
+      ],
+      "name": "acme--order@0123456789ab",
+      "piece_length": 262144,
+      "total_bytes": 200,
+      "infohash_v1": "71f535d5be74b8358099bb2208ab029606479b81",
+      "infohash_v2": "d7c236793724fb8190639c4d340bb7ab316607302ae821b386c0278b26e01e7a",
+      "torrent_b64": "ZDg6YW5ub3VuY2UzOTp1ZHA6Ly90cmFja2VyLm9wZW5mYWNlLmNvOjY5NjkvYW5ub3VuY2UxMzphbm5vdW5jZS1saXN0bGwzOTp1ZHA6Ly90cmFja2VyLm9wZW5mYWNlLmNvOjY5NjkvYW5ub3VuY2VlbDQyOnVkcDovL3RyYWNrZXIub3BlbnRyYWNrci5vcmc6MTMzNy9hbm5vdW5jZWVsMzM6dWRwOi8vb3Blbi5zdGVhbHRoLnNpOjgwL2Fubm91bmNlZWw0MTp1ZHA6Ly90cmFja2VyLnRvcnJlbnQuZXUub3JnOjQ1MS9hbm5vdW5jZWVsMzc6dWRwOi8vZXhvZHVzLmRlc3luYy5jb206Njk2OS9hbm5vdW5jZWVlMTA6Y3JlYXRlZCBieTM0Om9wZW5mYWNlLzEuMCAoaHR0cHM6Ly9vcGVuZmFjZS5jbykxMzpjcmVhdGlvbiBkYXRlaTBlNDppbmZvZDk6ZmlsZSB0cmVlZDk6dG9rZW5pemVyZDg6c3ViLmpzb25kMDpkNjpsZW5ndGhpMTAwZTExOnBpZWNlcyByb290MzI68QTp04MPk2kcooGDK/Q/VNf8qop4ad+FyBqMV0H1e89lZWUxNDp0b2tlbml6ZXIuanNvbmQwOmQ2Omxlbmd0aGkxMDBlMTE6cGllY2VzIHJvb3QzMjq/XBdbH9v8GaJFluzoipbDHkQUvqwgJWJ1jXu7PboQn2VlZTU6ZmlsZXNsZDY6bGVuZ3RoaTEwMGU0OnBhdGhsMTQ6dG9rZW5pemVyLmpzb25lZWQ0OmF0dHIxOnA2Omxlbmd0aGkyNjIwNDRlNDpwYXRobDQ6LnBhZDY6MjYyMDQ0ZWVkNjpsZW5ndGhpMTAwZTQ6cGF0aGw5OnRva2VuaXplcjg6c3ViLmpzb25lZWUxMjptZXRhIHZlcnNpb25pMmU0Om5hbWUyNDphY21lLS1vcmRlckAwMTIzNDU2Nzg5YWIxMjpwaWVjZSBsZW5ndGhpMjYyMTQ0ZTY6cGllY2VzNDA6mBIJCkOwY1TWmth37MNTvj29kLJ1z6xWWzA4VH7Y+mILWl/WFk/tP2UxMjpwaWVjZSBsYXllcnNkZWU=",
+      "packed_files": [
+        {
+          "Path": "tokenizer.json",
+          "SizeBytes": 100,
+          "SHA256Hex": "bf5c175b1fdbfc19a24596ece88a96c31e4414beac202562758d7bbb3dba109f",
+          "PiecesRootHex": "bf5c175b1fdbfc19a24596ece88a96c31e4414beac202562758d7bbb3dba109f"
+        },
+        {
+          "Path": "tokenizer/sub.json",
+          "SizeBytes": 100,
+          "SHA256Hex": "f104e9d3830f93691ca281832bf43f54d7fcaa8a7869df85c81a8c5741f57bcf",
+          "PiecesRootHex": "f104e9d3830f93691ca281832bf43f54d7fcaa8a7869df85c81a8c5741f57bcf"
+        }
+      ]
+    },
+    {
+      "id": "nested_dirs",
+      "repo_id": "acme/nested",
+      "revision": "0123456789abcdef0123456789abcdef01234567",
+      "files": [
+        {
+          "path": "1_Pooling/config.json",
+          "size": 200,
+          "seed": 18
+        },
+        {
+          "path": "config.json",
+          "size": 300,
+          "seed": 19
+        },
+        {
+          "path": "onnx/model.onnx",
+          "size": 5000,
+          "seed": 20
+        }
+      ],
+      "name": "acme--nested@0123456789ab",
+      "piece_length": 262144,
+      "total_bytes": 5500,
+      "infohash_v1": "d45b0001356639d2d2ee81dd4a90ebb183258d61",
+      "infohash_v2": "665cf2c110ffb553e311f0950f2f3172a513236cc80f9faf32829e8a820aa927",
+      "torrent_b64": "ZDg6YW5ub3VuY2UzOTp1ZHA6Ly90cmFja2VyLm9wZW5mYWNlLmNvOjY5NjkvYW5ub3VuY2UxMzphbm5vdW5jZS1saXN0bGwzOTp1ZHA6Ly90cmFja2VyLm9wZW5mYWNlLmNvOjY5NjkvYW5ub3VuY2VlbDQyOnVkcDovL3RyYWNrZXIub3BlbnRyYWNrci5vcmc6MTMzNy9hbm5vdW5jZWVsMzM6dWRwOi8vb3Blbi5zdGVhbHRoLnNpOjgwL2Fubm91bmNlZWw0MTp1ZHA6Ly90cmFja2VyLnRvcnJlbnQuZXUub3JnOjQ1MS9hbm5vdW5jZWVsMzc6dWRwOi8vZXhvZHVzLmRlc3luYy5jb206Njk2OS9hbm5vdW5jZWVlMTA6Y3JlYXRlZCBieTM0Om9wZW5mYWNlLzEuMCAoaHR0cHM6Ly9vcGVuZmFjZS5jbykxMzpjcmVhdGlvbiBkYXRlaTBlNDppbmZvZDk6ZmlsZSB0cmVlZDk6MV9Qb29saW5nZDExOmNvbmZpZy5qc29uZDA6ZDY6bGVuZ3RoaTIwMGUxMTpwaWVjZXMgcm9vdDMyOt/a0AARGyxIBktdmfAluGhe52aHPRh3vArEF3aUBCXzZWVlMTE6Y29uZmlnLmpzb25kMDpkNjpsZW5ndGhpMzAwZTExOnBpZWNlcyByb290MzI64XUsBSym5JQYPVR6Xwsl+xPZQ22dnfGodjDlJfTLX7dlZTQ6b25ueGQxMDptb2RlbC5vbm54ZDA6ZDY6bGVuZ3RoaTUwMDBlMTE6cGllY2VzIHJvb3QzMjopbz9MXHT876OSZNpX9AlrWgy6+kV2sLb3swOSYA8x2GVlZWU1OmZpbGVzbGQ2Omxlbmd0aGkyMDBlNDpwYXRobDk6MV9Qb29saW5nMTE6Y29uZmlnLmpzb25lZWQ0OmF0dHIxOnA2Omxlbmd0aGkyNjE5NDRlNDpwYXRobDQ6LnBhZDY6MjYxOTQ0ZWVkNjpsZW5ndGhpMzAwZTQ6cGF0aGwxMTpjb25maWcuanNvbmVlZDQ6YXR0cjE6cDY6bGVuZ3RoaTI2MTg0NGU0OnBhdGhsNDoucGFkNjoyNjE4NDRlZWQ2Omxlbmd0aGk1MDAwZTQ6cGF0aGw0Om9ubngxMDptb2RlbC5vbm54ZWVlMTI6bWV0YSB2ZXJzaW9uaTJlNDpuYW1lMjU6YWNtZS0tbmVzdGVkQDAxMjM0NTY3ODlhYjEyOnBpZWNlIGxlbmd0aGkyNjIxNDRlNjpwaWVjZXM2MDp3vv39KtcjfhE/J0I8QlbCGoy8yVSLnxYOT+LjBZjRJ94zhPQGDvD82mhA7IaL2Y7Vkc7QSVRAHG+RiahlMTI6cGllY2UgbGF5ZXJzZGVl",
+      "packed_files": [
+        {
+          "Path": "1_Pooling/config.json",
+          "SizeBytes": 200,
+          "SHA256Hex": "dfdad000111b2c48064b5d99f025b8685ee766873d1877bc0ac41776940425f3",
+          "PiecesRootHex": "dfdad000111b2c48064b5d99f025b8685ee766873d1877bc0ac41776940425f3"
+        },
+        {
+          "Path": "config.json",
+          "SizeBytes": 300,
+          "SHA256Hex": "e1752c052ca6e494183d547a5f0b25fb13d9436d9d9df1a87630e525f4cb5fb7",
+          "PiecesRootHex": "e1752c052ca6e494183d547a5f0b25fb13d9436d9d9df1a87630e525f4cb5fb7"
+        },
+        {
+          "Path": "onnx/model.onnx",
+          "SizeBytes": 5000,
+          "SHA256Hex": "296f3f4c5c74fcefa39264da57f4096b5a0cbafa4576b0b6f7b30392600f31d8",
+          "PiecesRootHex": "296f3f4c5c74fcefa39264da57f4096b5a0cbafa4576b0b6f7b30392600f31d8"
+        }
+      ]
+    }
+  ],
+  "generator": "openface-ai/openface pkg/torrentpack PackStream @ 74ec5e9 (MIT), go1.27.5",
+  "note": "url-list/announce/creation date live outside info and do not affect infohashes"
+}

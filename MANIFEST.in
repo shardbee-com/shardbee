@@ -1,0 +1,22 @@
+include LICENSE NOTICE README.md pyproject.toml Dockerfile
+recursive-include LICENSES *
+recursive-include spec *
+include docs/escrow.md docs/curation.md docs/seedbox.md docs/catalog-deploy.md
+recursive-include src/shardbee/ui/static *
+recursive-include src/shardbee/catalog/static *
+recursive-include src/shardbee/crawler/registry *.json
+recursive-include deploy/relay *
+include deploy/seedbox/shardbee-seedbox.service
+include deploy/donations/shardbee-verifier.service deploy/donations/shardbee-verifier.env.example
+include contracts/foundry.toml
+recursive-include contracts/src *.sol
+recursive-include contracts/script *.sol
+recursive-include contracts/test *.sol
+include tools/check_dist.py
+recursive-include tests *.py *.json *.js *.mjs
+include tests/vendor/LICENSE
+exclude tests/test_private_*.py tests/test_deploy_*.py
+prune contracts/out
+prune contracts/cache
+prune contracts/broadcast
+global-exclude __pycache__ *.py[cod] *.sqlite3 *.db

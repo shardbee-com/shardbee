@@ -1,0 +1,58 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "shardbee"
+version = "0.1.0"
+description = "Decentralized BitTorrent-based open ML model hub"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE", "LICENSES/*"]
+requires-python = ">=3.12,<3.14"
+classifiers = [
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+]
+dependencies = [
+    "libtorrent>=2.1,<2.2",
+    "aiohttp>=3.14.5,<4",
+    "coincurve>=21.0.0,<22",
+]
+
+[project.urls]
+Homepage = "https://shardbee.com"
+Source = "https://github.com/shardbee-com/shardbee"
+
+[project.optional-dependencies]
+dev = [
+    "pytest",
+    "pytest-timeout",
+    "pytest-socket",
+    "pyyaml",
+]
+og = ["pillow>=13,<14"]
+
+[project.scripts]
+shardbee = "shardbee.cli:main"
+shardbee-catalog = "shardbee.catalog.cli:main"
+shardbee-crawler = "shardbee.crawler.cli:main"
+shardbee-donations = "shardbee.donations.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"shardbee.ui" = ["static/*"]
+"shardbee.catalog" = ["static/*"]
+"shardbee.crawler" = ["registry/*.json"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+addopts = "--allow-hosts=127.0.0.1,::1 --timeout=60 --allow-unix-socket"
+
+[tool.ruff]
+line-length = 100
+target-version = "py313"

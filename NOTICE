@@ -1,0 +1,14 @@
+ShardBee
+Copyright 2026 The ShardBee Authors
+
+This product includes software derived from Pirate Face CLI
+(https://github.com/pirateface/pirateface_cli), licensed under the MIT License.
+
+This product includes software derived from OpenFace
+(https://github.com/openface-ai/openface, commit 74ec5e9), licensed under the MIT License.
+
+This product includes self-hosted fonts licensed under the SIL Open Font License 1.1
+(see LICENSES/OFL-1.1.txt):
+- Share Tech Mono — Copyright (c) 2012, Carrois Type Design (post@carrois.com), with Reserved Font Name "Share Tech Mono".
+- IBM Plex Mono — Copyright (c) 2017, IBM Corp. (https://www.ibm.com/plex/), with Reserved Font Name "IBM Plex Mono".
+- IBM Plex Sans — Copyright (c) 2017, IBM Corp. (https://www.ibm.com/plex/), with Reserved Font Name "IBM Plex Sans".

@@ -1,0 +1,44 @@
+[Unit]
+Description=ShardBee Standalone Keyless Multi-TB Seedbox
+After=network-online.target local-fs.target
+Wants=network-online.target
+# Never start if the dedicated HDD payload mount is absent (prevents writing TBs onto root SSD).
+RequiresMountsFor=/mnt/hdd/shardbee
+
+[Service]
+Type=simple
+User=shardbee
+Group=shardbee
+StateDirectory=shardbee-seedbox
+StateDirectoryMode=0750
+Environment=SHARDBEE_HOME=/var/lib/shardbee-seedbox
+# Optional operator env file (e.g. SHARDBEE_FORBIDDEN_BT_IPS=198.51.100.10,203.0.113.10)
+EnvironmentFile=-/etc/shardbee/seedbox.env
+# Edit --max-disk, --data-dir, --curator (for dynamic Kind 33012 trust/pins), or --publisher / --pin flags.
+ExecStart=/usr/local/bin/shardbee seedbox \
+  --max-disk 2TB \
+  --min-free 50GB \
+  --data-dir /mnt/hdd/shardbee \
+  --state-dir /var/lib/shardbee-seedbox \
+  --bt-listen 0.0.0.0:6881,[::]:6881 \
+  --publisher npub1wxlx6y8am4wsq6yqusgdv4sjy30rl3lgl6nut56a79st9e8hlxrqa652wl
+# Optional dynamic curation (add to ExecStart): --curator <your-curator-npub>
+# Optional earning mode (beta). Put SHARDBEE_RPC_BASE=<https-url> in the env file (root-owned, 0600):
+#   EnvironmentFile=/etc/shardbee/seedbox.env
+# then add to ExecStart:
+#   --earn --endpoint <public-ip>:6881 --payout-address 0x...
+# SIGINT triggers clean fastresume flush to /var/lib/shardbee-seedbox/resume/ before exit.
+KillSignal=SIGINT
+TimeoutStopSec=60
+Restart=on-failure
+RestartSec=15
+
+# Sandboxing: strictly unprivileged & keyless.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/shardbee-seedbox /mnt/hdd/shardbee
+
+[Install]
+WantedBy=multi-user.target

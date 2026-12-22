@@ -1,0 +1,26 @@
+{
+  "name": "ShardBee \u2014 Open-Weight Models Over BitTorrent & Nostr",
+  "short_name": "ShardBee",
+  "description": "Download open-weight AI models peer-to-peer over BitTorrent, verified with creator Nostr signatures, and earn USDT/USDC seeding bounties.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#1a1b26",
+  "theme_color": "#1a1b26",
+  "icons": [
+    {
+      "src": "/static/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    },
+    {
+      "src": "/static/favicon-192x192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "/static/apple-touch-icon.png",
+      "sizes": "180x180",
+      "type": "image/png"
+    }
+  ]
+}
