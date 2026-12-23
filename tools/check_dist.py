@@ -22,6 +22,7 @@ EXPECTED_ENTRY_POINTS: dict[str, str] = {
     "shardbee": "shardbee.cli:main",
     "shardbee-catalog": "shardbee.catalog.cli:main",
     "shardbee-crawler": "shardbee.crawler.cli:main",
+    "shardbee-donations": "shardbee.donations.cli:main",
 }
 
 REQUIRED_WHEEL_FILES: tuple[str, ...] = (
@@ -105,7 +106,13 @@ def _is_disallowed_member(rel: str) -> str | None:
     if parts[0] == "docs" and rel not in ALLOWED_PUBLIC_DOCS:
         return f"unexpected doc file in archive: {rel}"
     if parts[0] == "deploy" and not (
-        rel.startswith("deploy/relay/") or rel == "deploy/seedbox/shardbee-seedbox.service"
+        rel.startswith("deploy/relay/")
+        or rel
+        in (
+            "deploy/seedbox/shardbee-seedbox.service",
+            "deploy/donations/shardbee-verifier.service",
+            "deploy/donations/shardbee-verifier.env.example",
+        )
     ):
         return f"unexpected deploy path in archive: {rel}"
     if parts[0] == "contracts" and not (
