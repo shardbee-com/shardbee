@@ -1340,7 +1340,7 @@ def test_ssr_pages_notices_jsonld_og_sitemap_llms_feeds_and_demo(
                     assert (w, h) == (og.W, og.H)
                     assert og_png != og.fallback_bytes()
                 else:
-                    assert (w, h) == (1, 1)
+                    assert og_png == og.fallback_bytes()
 
                 # Sitemap: includes /datasets and both visible datasets, omits unapproved
                 sm = await (await cli_b.get("/sitemap.xml")).text()
