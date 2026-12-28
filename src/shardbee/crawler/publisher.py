@@ -13,6 +13,7 @@ from typing import Any
 
 from shardbee import safety
 from shardbee.constants import (
+    DATASET_MANIFEST_SCHEMA,
     DEFAULT_CRAWLER_PUBLISH_PACE_S,
     DEFAULT_TORRENT_BLOB_BASE_URL,
     INLINE_TORRENT_MAX_BYTES,
@@ -34,13 +35,17 @@ from shardbee.curator import (
     MAX_LICENSE_LEN as CURATOR_MAX_LICENSE_LEN,
     build_crawler_status_event,
 )
+from shardbee.dataset_policy import release_eligible
 from shardbee.licenses import normalize_license
 from shardbee.manifest import (
+    DatasetPolicyError,
     build_ext_v1_manifest,
     build_manifest_event,
     build_refs_event,
+    fit_dataset_manifest_event,
     jcs_canonicalize,
     make_torrent_file_entry,
+    manifest_asset_type,
     serialized_event_bytes,
     verify_manifest_event,
     verify_refs_event,
@@ -391,6 +396,12 @@ class CrawlerPublisher:
                 now = float(self._clock())
                 btih = str(row["btih"]).lower()
                 manifest_ev = Event.from_dict(json.loads(str(row["manifest_event_json"])))
+                if not release_eligible(
+                    json.loads(manifest_ev.content),
+                    manifest_ev.pubkey,
+                    trusted_crawlers=(self.keypair.pubkey_hex,),
+                )[0]:
+                    continue
                 refs_ev = Event.from_dict(json.loads(str(row["refs_event_json"])))
                 need_m = self._eligible_retry_relays(
                     manifest_ev.id, now=now, retry_cooldown_s=retry_cooldown_s
@@ -433,6 +444,12 @@ class CrawlerPublisher:
                 try:
                     now = float(self._clock())
                     manifest_ev = Event.from_dict(json.loads(str(hrow["manifest_event_json"])))
+                    if not release_eligible(
+                        json.loads(manifest_ev.content),
+                        manifest_ev.pubkey,
+                        trusted_crawlers=(self.keypair.pubkey_hex,),
+                    )[0]:
+                        continue
                     refs_raw = str(hrow.get("refs_event_json") or "")
                     refs_ev = Event.from_dict(json.loads(refs_raw)) if refs_raw else None
                     need_m = self._eligible_retry_relays(
@@ -600,49 +617,76 @@ class CrawlerPublisher:
         if clean_summary:
             ext_meta["summary"] = clean_summary
 
+        is_ds = plan.repo_type == "dataset"
+        t_entry: dict[str, Any] = {
+            "btih": built.btih,
+            "btmh": built.btmh,
+            "profile": PROFILE_PF_HYBRID,
+            "role": "own",
+        }
+        if not is_ds:
+            t_entry["file_map"] = {fp.path: fp.path for fp in plan.files}
+        hf_origin: dict[str, Any] = {
+            "repo": plan.upstream_repo or plan.repo if is_ds else plan.repo,
+            "commit": plan.commit,
+            "upstream_digest_alg": "sha256",
+        }
+        if is_ds:
+            hf_origin["repo_type"] = "dataset"
         body: dict[str, Any] = {
-            "schema": MANIFEST_SCHEMA,
+            "schema": DATASET_MANIFEST_SCHEMA if is_ds else MANIFEST_SCHEMA,
             "repo": plan.repo,
             "revision": plan.commit,
             "files": files_entries,
-            "torrents": [
-                {
-                    "btih": built.btih,
-                    "btmh": built.btmh,
-                    "profile": PROFILE_PF_HYBRID,
-                    "role": "own",
-                    "file_map": {fp.path: fp.path for fp in plan.files},
-                }
-            ],
+            "torrents": [t_entry],
             "torrent_file": tf,
             "web_seeds": [],
             "trackers": eff_trackers,
             "license": plan.license,
-            "hf_origin": {
-                "repo": plan.repo,
-                "commit": plan.commit,
-                "upstream_digest_alg": "sha256",
-            },
+            "hf_origin": hf_origin,
             "ext": ext_meta,
         }
+        if is_ds:
+            ds_obj: dict[str, Any] = {
+                "skipped": {"files": plan.skipped_files, "bytes": plan.skipped_bytes}
+            }
+            if plan.size_category:
+                ds_obj["size_category"] = plan.size_category
+            body["dataset"] = ds_obj
+            if not release_eligible(
+                body, self.keypair.pubkey_hex, trusted_crawlers=(self.keypair.pubkey_hex,)
+            )[0]:
+                raise HFSkippedError(
+                    "contested_license",
+                    f"{plan.repo} has a license that isn't on ShardBee's open list ({plan.license}); "
+                    "only an independent publisher can publish it",
+                )
         existing_rel = self.state.get_hf_release(plan.repo, plan.commit)
         if existing_rel is not None:
             prev_m = Event.from_dict(json.loads(str(existing_rel["manifest_event_json"])))
             ts = max(ts, prev_m.created_at + 1)
 
-        manifest_ev = build_manifest_event(self.keypair, body, created_at=ts)
-        if (
-            serialized_event_bytes(manifest_ev) > MANIFEST_MAX_EVENT_BYTES
-            and result.summary_from_readme
-            and "summary" in body["ext"]
-        ):
-            body["ext"].pop("summary", None)
+        if is_ds:
+            try:
+                manifest_ev = fit_dataset_manifest_event(
+                    self.keypair, body, created_at=ts, drop_auto_summary=result.summary_from_readme
+                )
+            except DatasetPolicyError as exc:
+                raise HFSkippedError(exc.reason, str(exc)) from exc
+        else:
             manifest_ev = build_manifest_event(self.keypair, body, created_at=ts)
-        if serialized_event_bytes(manifest_ev) > MANIFEST_MAX_EVENT_BYTES:
-            raise HFSkippedError(
-                "manifest_too_large",
-                f"serialized manifest for {plan.repo}@{plan.commit} exceeds {MANIFEST_MAX_EVENT_BYTES} bytes",
-            )
+            if (
+                serialized_event_bytes(manifest_ev) > MANIFEST_MAX_EVENT_BYTES
+                and result.summary_from_readme
+                and "summary" in body["ext"]
+            ):
+                body["ext"].pop("summary", None)
+                manifest_ev = build_manifest_event(self.keypair, body, created_at=ts)
+            if serialized_event_bytes(manifest_ev) > MANIFEST_MAX_EVENT_BYTES:
+                raise HFSkippedError(
+                    "manifest_too_large",
+                    f"serialized manifest for {plan.repo}@{plan.commit} exceeds {MANIFEST_MAX_EVENT_BYTES} bytes",
+                )
         verify_manifest_event(manifest_ev, torrent_bytes=built.raw)
 
         # 2. Atomically write verified .torrent blob BEFORE saving/publishing Kind 33003!
@@ -664,7 +708,11 @@ class CrawlerPublisher:
                 prev_r = Event.from_dict(json.loads(str(latest_refs_rel["refs_event_json"])))
                 refs_ts = max(refs_ts, prev_r.created_at + 1)
             refs_ev = build_refs_event(
-                self.keypair, plan.repo, {"main": plan.commit}, created_at=refs_ts
+                self.keypair,
+                plan.repo,
+                {"main": plan.commit},
+                created_at=refs_ts,
+                asset_type="dataset" if is_ds else "model",
             )
             verify_refs_event(refs_ev)
 
@@ -732,6 +780,13 @@ class CrawlerPublisher:
         rel = self.state.get_hf_release(repo, commit_sha)
         if rel is None:
             raise KeyError(f"HF release not found: {repo}@{commit_sha}")
+        manifest_ev = Event.from_dict(json.loads(str(rel["manifest_event_json"])))
+        m_body = json.loads(manifest_ev.content)
+        ok_el, rsn_el = release_eligible(
+            m_body, manifest_ev.pubkey, trusted_crawlers=(self.keypair.pubkey_hex,)
+        )
+        if not ok_el:
+            raise HFSkippedError("contested_license", f"{repo} is not eligible: {rsn_el}")
         now = float(self._clock())
         refs_ts = int(now)
         latest_refs_rel = self.state.latest_hf_release_with_refs(repo)
@@ -739,10 +794,13 @@ class CrawlerPublisher:
             prev_r = Event.from_dict(json.loads(str(latest_refs_rel["refs_event_json"])))
             refs_ts = max(refs_ts, prev_r.created_at + 1)
         refs_ev = build_refs_event(
-            self.keypair, repo, {"main": commit_sha.lower()}, created_at=refs_ts
+            self.keypair,
+            repo,
+            {"main": commit_sha.lower()},
+            created_at=refs_ts,
+            asset_type=manifest_asset_type(m_body),
         )
         verify_refs_event(refs_ev)
-        manifest_ev = Event.from_dict(json.loads(str(rel["manifest_event_json"])))
         self.state.save_hf_release(
             repo=repo,
             commit_sha=commit_sha,

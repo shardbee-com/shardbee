@@ -16,7 +16,15 @@ from pathlib import Path
 from typing import Any
 
 from shardbee import safety
-from shardbee.constants import BUNDLE_DIRNAME, ShardBeePaths, get_paths
+from shardbee.constants import (
+    BUNDLE_DIRNAME,
+    DATASET_REFS_SCHEMA,
+    DATASET_REPO_PREFIX,
+    DEFAULT_HF_MAX_DATASET_BYTES,
+    REFS_SCHEMA,
+    ShardBeePaths,
+    get_paths,
+)
 from shardbee.daemon import (
     ControlClient,
     Daemon,
@@ -24,14 +32,19 @@ from shardbee.daemon import (
     release_locks,
     write_secret_file,
 )
+from shardbee.dataset_policy import is_ours
 from shardbee.index import Index
+from shardbee.licenses import is_open_dataset_license, normalize_license
 from shardbee.manifest import (
     ManifestError,
     build_native_release,
     build_nip35_event,
     build_refs_event,
     export_bundle,
+    manifest_asset_type,
+    plan_dataset_event_budget,
     primary_torrent_entry,
+    select_dataset_files,
     verify_manifest_event,
     verify_refs_event,
 )
@@ -80,7 +93,7 @@ class PublishResult:
     btmh: str
     manifest_event: Event
     refs_event: Event
-    nip35_event: Event
+    nip35_event: Event | None
     torrent_bytes: bytes
     seed_root: Path
     bundle_dir: Path
@@ -160,7 +173,12 @@ async def persist_and_seed_release(
             enforce_profile_plen=enforce_profile_plen,
         )
     if refs_ev is not None:
-        verify_refs_event(refs_ev)
+        refs_body = verify_refs_event(refs_ev)
+        exp_refs_schema = (
+            DATASET_REFS_SCHEMA if manifest_asset_type(body) == "dataset" else REFS_SCHEMA
+        )
+        if refs_body.get("schema") != exp_refs_schema or refs_body.get("repo") != repo:
+            raise ManifestError("refs event schema or repo mismatch against manifest")
 
     def _commit_metadata(eff_store: Store, *, skip_manifest: bool = False) -> str:
         idx = daemon.index if daemon is not None else Index(eff_store)
@@ -330,39 +348,101 @@ async def publish_dir(
     notify_daemon: bool = True,
     bundle_out: Path | str | None = None,
     created_at: int | None = None,
+    dataset: bool = False,
+    size_category: str | None = None,
+    trusted_crawlers: Iterable[str] = (),
 ) -> PublishResult:
     """Stage-first publish: copy regular files with O_NOFOLLOW+fstat into 0o700 staging, build, promote atomically (#30/#38)."""
     p = paths or (daemon.paths if daemon is not None else get_paths())
     p.ensure_dirs()
     kp, src_dir = keypair or load_keypair(p), Path(directory)
 
+    if dataset:
+        if base_model:
+            raise ValueError("base_model doesn't apply to datasets")
+        norm_repo = repo if repo.startswith(DATASET_REPO_PREFIX) else f"{DATASET_REPO_PREFIX}{repo}"
+        if len(safety.validate_rel_path(norm_repo)) not in (2, 3):
+            raise ManifestError(
+                f"dataset repo must be datasets/<slug> or datasets/<org>/<name>: {norm_repo!r}"
+            )
+        eff_lic = normalize_license(license_spdx, reject_openface=True)
+        if isinstance(license_spdx, str) and license_spdx.strip():
+            eff_lic = license_spdx.strip()
+        if not is_open_dataset_license(eff_lic) and is_ours(
+            kp.pubkey_hex, trusted_crawlers=trusted_crawlers
+        ):
+            raise ValueError(
+                f"{norm_repo} has a license that isn't on ShardBee's open list ({eff_lic}); "
+                "only an independent publisher can publish it"
+            )
+    else:
+        if isinstance(repo, str) and repo.startswith(DATASET_REPO_PREFIX):
+            raise ManifestError(
+                'model names can\'t start with "datasets/"; use --dataset to publish a dataset'
+            )
+        norm_repo = repo
+
     silent_top = frozenset({".pad", BUNDLE_DIRNAME, ".git"})
     rel_paths: list[str] = []
     skipped_hidden: list[str] = []
+    all_entries: list[tuple[str, int]] = []
     for d, dirnames, names in src_dir.walk(follow_symlinks=False):
         is_top = d == src_dir
         rel_dir = "" if is_top else "/".join(d.relative_to(src_dir).parts)
+        in_hidden = bool(rel_dir) and safety.is_hidden_path(rel_dir)
         keep_dirs: list[str] = []
         for dn in dirnames:
             rel_d = f"{rel_dir}/{dn}" if rel_dir else dn
             if safety.is_hidden_path(rel_d):
-                if not (is_top and dn in silent_top):
+                if not in_hidden and not (is_top and dn in silent_top):
                     skipped_hidden.append(f"{rel_d}/")
+                if dataset:
+                    keep_dirs.append(dn)
             else:
                 keep_dirs.append(dn)
         dirnames[:] = keep_dirs
         for f in names:
             rel_f = f"{rel_dir}/{f}" if rel_dir else f
             if safety.is_hidden_path(rel_f):
-                if not (is_top and f in silent_top):
+                if not in_hidden and not (is_top and f in silent_top):
                     skipped_hidden.append(rel_f)
+                if dataset:
+                    st = os.lstat(src_dir / rel_f)
+                    all_entries.append((rel_f, st.st_size if stat.S_ISREG(st.st_mode) else 0))
                 continue
-            rel_paths.append(rel_f)
+            if dataset:
+                st = os.lstat(src_dir / rel_f)
+                all_entries.append((rel_f, st.st_size if stat.S_ISREG(st.st_mode) else 0))
+            else:
+                rel_paths.append(rel_f)
     skipped_hidden.sort()
-    safety.validate_path_set(rel_paths)
-    for rel in rel_paths:
-        safety.classify_file_role(rel)
-        safety.validate_local_file(src_dir, rel)
+    ds_sel = None
+    if dataset:
+        ds_sel = select_dataset_files(
+            norm_repo, all_entries, max_bytes=DEFAULT_HF_MAX_DATASET_BYTES
+        )
+        plan_dataset_event_budget(
+            norm_repo,
+            ds_sel.selected,
+            license_spdx=eff_lic,
+            skipped_files=ds_sel.skipped_files,
+            skipped_bytes=ds_sel.skipped_bytes,
+            size_category=size_category,
+            parent_revision=parent_revision,
+            trackers=list(trackers),
+            web_seeds=list(web_seeds),
+            torrent_urls=list(torrent_urls),
+            ext=ext,
+            include_summary=False,
+        )
+        rel_paths = [rp for rp, _, _ in ds_sel.selected]
+        for rel in rel_paths:
+            safety.validate_local_file(src_dir, rel)
+    else:
+        safety.validate_path_set(rel_paths)
+        for rel in rel_paths:
+            safety.classify_file_role(rel)
+            safety.validate_local_file(src_dir, rel)
 
     stage_dir = Path(tempfile.mkdtemp(dir=p.torrents_dir, prefix=".publish-stage-"))
     os.chmod(stage_dir, 0o700)
@@ -386,8 +466,9 @@ async def publish_dir(
         manifest_ev, body, built = build_native_release(
             kp,
             stage_dir,
-            repo=repo,
+            repo=norm_repo,
             license_spdx=license_spdx,
+            paths=rel_paths if dataset else None,
             parent_revision=parent_revision,
             base_model=base_model,
             web_seeds=list(web_seeds),
@@ -396,6 +477,10 @@ async def publish_dir(
             ext=ext,
             plen=plen,
             created_at=created_at,
+            asset_type="dataset" if dataset else "model",
+            skipped_files=ds_sel.skipped_files if ds_sel is not None else 0,
+            skipped_bytes=ds_sel.skipped_bytes if ds_sel is not None else 0,
+            size_category=size_category,
         )
         rev = body["revision"]
         seed_root = p.torrents_dir / built.btmh
@@ -424,18 +509,25 @@ async def publish_dir(
     export_bundle(bdir, manifest_ev, built.raw)
 
     with open_store(p.db_path, daemon=daemon, store=store) as eff_store:
-        rt = eff_store.get_refs_and_tags(kp.pubkey_hex, repo)
+        rt = eff_store.get_refs_and_tags(kp.pubkey_hex, norm_repo)
     refs_map, tags_map = (dict(rt[0]), dict(rt[1])) if rt else ({}, {})
     refs_map[ref] = rev
     if tags:
         tags_map.update(tags)
-    refs_ev = build_refs_event(kp, repo, refs_map, tags_map=tags_map or None, created_at=created_at)
-    nip35_ev = build_nip35_event(kp, body, created_at=created_at)
+    refs_ev = build_refs_event(
+        kp,
+        norm_repo,
+        refs_map,
+        tags_map=tags_map or None,
+        created_at=created_at,
+        asset_type="dataset" if dataset else "model",
+    )
+    nip35_ev = None if dataset else build_nip35_event(kp, body, created_at=created_at)
 
     relay_results = await persist_and_seed_release(
         paths=p,
         pubkey=kp.pubkey_hex,
-        repo=repo,
+        repo=norm_repo,
         body=body,
         torrent_bytes=built.raw,
         manifest_ev=manifest_ev,
@@ -452,7 +544,7 @@ async def publish_dir(
         wait_complete=True,
     )
     return PublishResult(
-        repo,
+        norm_repo,
         rev,
         kp.pubkey_hex,
         kp.npub,

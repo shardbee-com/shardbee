@@ -2883,3 +2883,27 @@ tbody tr:hover { background: var(--crt-surface-2); }
     border: 1px solid CanvasText;
   }
 }
+
+/* Seeder Claim Page (/claim) */
+.claim-cta-line { margin: 10px 0 0; }
+.claim-controls { display: flex; flex-direction: column; gap: 12px; }
+.claim-field { display: flex; flex-direction: column; gap: 8px; }
+.claim-input-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.claim-addr-input { flex: 1 1 320px; min-width: 0; font-family: var(--crt-mono); }
+.claim-list-status { display: flex; flex-direction: column; gap: 6px; margin-bottom: 14px; }
+.claim-total-line { margin: 0; font-weight: 600; color: var(--crt-ink); }
+.claim-rows { display: flex; flex-direction: column; gap: 14px; }
+.claim-row { margin-bottom: 0; display: flex; flex-direction: column; gap: 10px; }
+.claim-row-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; }
+.claim-row-title { font-size: 17px; color: var(--crt-ink); overflow-wrap: anywhere; }
+.claim-row-meta { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.claim-amounts { display: flex; flex-wrap: wrap; gap: 12px 24px; }
+.claim-metric { display: flex; flex-direction: column; gap: 2px; }
+.claim-tx-hash { margin: 0; overflow-wrap: anywhere; word-break: break-all; }
+.claim-host .trust-note, .claim-host .donate-status { overflow-wrap: anywhere; }
+.claim-actions { margin-bottom: 0; }
+@media (max-width: 640px) {
+  .claim-input-row { flex-direction: column; align-items: stretch; }
+  .claim-addr-input { flex: 1 1 auto; width: 100%; }
+  .claim-amounts { flex-direction: column; gap: 8px; }
+}

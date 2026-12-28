@@ -973,13 +973,14 @@ def test_bridge_import_hf_basalt_npz_drops_caps_digest_has_lfs_and_existing_pins
                 )
             monkeypatch.setattr(bridge_hf, "_fetch_hf_meta", orig_fetch)
 
-            # 5. Pre-existing pin without .npz, and one without .basalt, both re-import cleanly!
-            for extra_name, extra_bytes, tag in (
-                ("edit.npz", good_npz, "pin_no_npz"),
-                ("model.basalt", basalt_bytes, "pin_no_basalt"),
+            # 5. Pre-existing pin without .npz, .basalt, or .st all re-import cleanly!
+            st_bytes = _make_safetensors(128, seed=19)
+            for extra_name, extra_bytes, tag, cp in (
+                ("edit.npz", good_npz, "pin_no_npz", "5" * 40),
+                ("model.basalt", basalt_bytes, "pin_no_basalt", "6" * 40),
+                ("model.st", st_bytes, "pin_no_st", "7" * 40),
             ):
                 repo_p = f"aesoteric/{tag}"
-                cp = "5" * 40 if tag == "pin_no_npz" else "6" * 40
                 fake_hf.configure_repo(repo_p, default_commit=cp, license_name="mit")
                 fake_hf.add_file(repo_p, cp, "config.json", cfg_bytes, is_lfs=False)
                 p_home = get_paths(tmp_path / tag)
@@ -993,7 +994,7 @@ def test_bridge_import_hf_basalt_npz_drops_caps_digest_has_lfs_and_existing_pins
                     notify_daemon=False,
                     created_at=1_760_000_000,
                 )
-                # Now the repo gains the .npz or .basalt (simulating upgrading from an older ShardBee that skipped it)
+                # Now the repo gains the newly eligible file (simulating upgrading from an older ShardBee)
                 fake_hf.add_file(repo_p, cp, extra_name, extra_bytes, is_lfs=True)
                 second = await import_hf(
                     repo_p,
@@ -1009,5 +1010,36 @@ def test_bridge_import_hf_basalt_npz_drops_caps_digest_has_lfs_and_existing_pins
                 assert extra_name in second.skipped_unsafe
                 b_sec = json.loads(second.manifest_event.content)
                 assert [f["path"] for f in b_sec["files"]] == ["config.json"]
+
+            # 6. New release with .st weights, notices, custom license, and excluded code imports cleanly.
+            repo_st, c_st = "aesoteric/new-st-model", "8" * 40
+            fake_hf.configure_repo(repo_st, default_commit=c_st, license_name="Custom-License-1.0")
+            for rel, data, is_lfs in (
+                ("model.st", st_bytes, True),
+                ("LICENSE", b"Custom\n", False),
+                ("NOTICE", b"Notice\n", False),
+                ("config.json", cfg_bytes, False),
+                ("modeling.py", b"print(1)\n", False),
+                ("weights.bin", b"bad\n", True),
+            ):
+                fake_hf.add_file(repo_st, c_st, rel, data, is_lfs=is_lfs)
+            r_st = await import_hf(
+                repo_st,
+                paths=get_paths(tmp_path / "new_st"),
+                keypair=kp,
+                hf_base=fake_hf.base_url,
+                allow_loopback=True,
+                stage_into_daemon=False,
+                notify_daemon=False,
+            )
+            b_st = json.loads(r_st.manifest_event.content)
+            assert b_st["license"] == "Custom-License-1.0"
+            assert [(f["path"], f["role"]) for f in b_st["files"]] == [
+                ("LICENSE", "license"),
+                ("NOTICE", "license"),
+                ("config.json", "config"),
+                ("model.st", "weights"),
+            ]
+            assert set(r_st.skipped_unsafe) >= {"modeling.py", "weights.bin"}
 
     asyncio.run(_run())

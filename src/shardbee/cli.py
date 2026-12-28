@@ -13,6 +13,7 @@ import random
 import secrets
 import shlex
 import signal
+import sqlite3
 import sys
 import time
 import webbrowser
@@ -70,6 +71,7 @@ from shardbee.bounty.probe import (
     probe_accept_candidates,
     probe_bt_reachable,
 )
+from shardbee.bounty.proof import inventory_is_current
 from shardbee.bridge import OpenFaceClient, import_hf
 from shardbee.constants import (
     APP_NAME,
@@ -117,11 +119,13 @@ from shardbee.curator import (
     CuratorInitRequiredError,
     CuratorPublishResult,
     CuratorRMWError,
+    add_trusted_crawler_arg,
     curator_cache_path,
     fetch_curator_docs,
     format_npub_short,
     load_local_curator_cache,
     parse_pubkey_hex,
+    parse_trusted_crawlers,
     rmw_curator_document,
     validate_creator_label,
     validate_curator_repo,
@@ -130,6 +134,7 @@ from shardbee.curator import (
 )
 from shardbee.curator import MAX_LICENSE_LEN as CURATOR_MAX_LICENSE_LEN
 from shardbee.daemon import ControlClient, Daemon, DaemonConfig
+from shardbee.dataset_policy import is_dataset_body, is_dataset_repo, release_eligible
 from shardbee.doctor import run_doctor
 from shardbee.evm import (
     ESCROW_DEFAULT_GRACE_DAYS,
@@ -150,10 +155,16 @@ from shardbee.evm import (
 from shardbee.fetch import fetch_torrent_metadata
 from shardbee.importer_magnet import import_magnet
 from shardbee.index import Index
-from shardbee.licenses import normalize_license
-from shardbee.manifest import is_ext_btv1_manifest, primary_torrent_entry
+from shardbee.licenses import is_open_dataset_license, normalize_license
+from shardbee.manifest import (
+    ManifestError,
+    is_ext_btv1_manifest,
+    manifest_asset_type,
+    primary_torrent_entry,
+    verify_manifest_event,
+)
 from shardbee.names import NameResolver
-from shardbee.nostr.event import Event, get_d_tag
+from shardbee.nostr.event import Event, get_d_tag, select_winning_event
 from shardbee.nostr.keys import decode_nip19
 from shardbee.nostr.relay import RelayPool
 from shardbee.payments import PaymentLedger
@@ -166,7 +177,7 @@ from shardbee.publish import (
     summarize_relay_results,
     whoami,
 )
-from shardbee.pull import pull_to_hf_cache
+from shardbee.pull import dataset_skipped_line, pull_to_hf_cache
 from shardbee.relays import (
     ResolvedRelays,
     load_relays_config,
@@ -184,6 +195,7 @@ from shardbee.seedbox import (
     parse_byte_size,
     parse_pubkey_or_npub,
 )
+from shardbee.seedbox_status import build_report, publish_status, render_table
 from shardbee.seeding import SeedingConfig
 from shardbee.store import Store
 from shardbee.torrent.profile import parse_torrent
@@ -366,6 +378,17 @@ def _cmd_whoami(a: argparse.Namespace) -> int:
 
 
 def _cmd_seedbox(a: argparse.Namespace) -> int:
+    missing = [
+        flag
+        for flag, val in (("--max-disk", a.max_disk), ("--data-dir", a.data_dir))
+        if val is None
+    ]
+    if missing:
+        print(
+            f"shardbee seedbox: error: the following arguments are required: {', '.join(missing)}",
+            file=sys.stderr,
+        )
+        return 2
     earn_enabled = bool(getattr(a, "earn", False))
     if not earn_enabled and (
         getattr(a, "endpoint", None) is not None
@@ -412,6 +435,7 @@ def _cmd_seedbox(a: argparse.Namespace) -> int:
             official_publishers=off_pubs,
             curators=curators,
             pins=frozenset(a.pin or ()),
+            trusted_crawlers=parse_trusted_crawlers(getattr(a, "trusted_crawler", None)),
             enable_hf_webseed=not bool(getattr(a, "no_hf_webseed", False)),
             bt_listen=a.bt_listen,
             bt_outgoing=a.bt_outgoing or "",
@@ -450,6 +474,9 @@ def _cmd_seedbox(a: argparse.Namespace) -> int:
                     is_enrolled=earner.is_enrolled if earner is not None else None,
                 ) as sb,
                 earner.running(sb) if earner is not None else contextlib.nullcontext(),
+                publish_status(sb, cfg.state_dir, cfg.status_interval_s)
+                if not a.once
+                else contextlib.nullcontext(),
             ):
                 for sig in (signal.SIGINT, signal.SIGTERM):
                     with contextlib.suppress(NotImplementedError):
@@ -485,6 +512,20 @@ def _cmd_seedbox(a: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_seedbox_status(a: argparse.Namespace) -> int:
+    if a.max_disk is not None or a.data_dir is not None:
+        print("error: --max-disk and --data-dir can't be used with status", file=sys.stderr)
+        return 2
+    report = build_report(state_dir=a.state_dir, home=a.home, status_filter=a.status_filter)
+    if a.json:
+        print(json.dumps(report, indent=2))
+    elif report["health"] == "error":
+        print(f"error: {report['message']}", file=sys.stderr)
+    else:
+        print(render_table(report))
+    return 0 if report["health"] == "running" else 1
+
+
 def _cmd_daemon(a: argparse.Namespace) -> int:
     p = get_paths(a.home)
     relays = _resolve_cli_relays(a, p).relays
@@ -511,6 +552,7 @@ def _cmd_daemon(a: argparse.Namespace) -> int:
         ),
         ui_enabled=not a.no_ui,
         enable_dht=bool(getattr(a, "enable_dht", False)),
+        trusted_crawlers=parse_trusted_crawlers(getattr(a, "trusted_crawler", None)),
     )
 
     async def _run() -> None:
@@ -533,6 +575,7 @@ def _with_primary_tracker(extra: Iterable[str] | None) -> tuple[str, ...]:
 def _cmd_publish(a: argparse.Namespace) -> int:
     p = get_paths(a.home)
     relays = _resolve_cli_relays(a, p).relays
+    tc_set = parse_trusted_crawlers(getattr(a, "trusted_crawler", None))
     r = asyncio.run(
         publish_dir(
             a.directory,
@@ -544,6 +587,8 @@ def _cmd_publish(a: argparse.Namespace) -> int:
             trackers=_with_primary_tracker(a.tracker),
             web_seeds=a.web_seed or (),
             allow_loopback=a.allow_loopback,
+            dataset=bool(getattr(a, "dataset", False)),
+            trusted_crawlers=tc_set,
         )
     )
     rel_summary = summarize_relay_results(relays, r.relay_results)
@@ -564,14 +609,16 @@ def _cmd_publish(a: argparse.Namespace) -> int:
 
 
 def _cmd_import_hf(a: argparse.Namespace) -> int:
+    is_ds = bool(getattr(a, "dataset", False))
     if a.prefer == "pf" and a.no_pf:
         raise ValueError("--prefer pf conflicts with --no-pf")
     if a.prefer == "of" and a.no_of:
         raise ValueError("--prefer of conflicts with --no-of")
     p = get_paths(a.home)
     relays = _resolve_cli_relays(a, p).relays
-    pf_base = None if a.no_pf else a.pf_api
-    if a.no_of:
+    tc_set = parse_trusted_crawlers(getattr(a, "trusted_crawler", None))
+    pf_base = None if (is_ds or a.no_pf) else a.pf_api
+    if is_ds or a.no_of:
         of_base = None
     elif a.of_api is not None:
         of_base = a.of_api
@@ -590,6 +637,8 @@ def _cmd_import_hf(a: argparse.Namespace) -> int:
             trackers=_with_primary_tracker(a.tracker),
             relays=relays,
             allow_loopback=a.allow_loopback,
+            dataset=is_ds,
+            trusted_crawlers=tc_set,
         )
     )
     rel_summary = summarize_relay_results(relays, r.relay_results)
@@ -667,6 +716,13 @@ def _cmd_pull(a: argparse.Namespace) -> int:
             allow_loopback=a.allow_loopback,
         )
     )
+    if r.asset_type == "dataset":
+        print(str(r.snapshot_dir))
+        if sk_line := dataset_skipped_line(r.skipped_files, r.skipped_bytes):
+            print(sk_line)
+        if r.loading_hint:
+            print(r.loading_hint)
+        return 0
     return _jprint(
         {
             "repo_id": r.repo_id,
@@ -1118,6 +1174,39 @@ def _verified_bounty(
     return out
 
 
+def _offer_eligible_in_store(
+    store: Store,
+    offer: dict[str, Any],
+    *,
+    trusted_crawlers: frozenset[str] = frozenset(),
+    require_manifest: bool = True,
+) -> tuple[bool, str]:
+    btmh = str(offer.get("btmh") or "")
+    want_dig = str(offer.get("manifest_digest") or "")
+    snap = store.get_bounty_manifest(want_dig) if want_dig else None
+    found: tuple[Event, dict[str, Any]] | None = None
+    if snap is not None and (
+        primary_torrent_entry(snap[1]).get("btmh", "") == btmh
+        and manifest_digest(snap[1]) == want_dig
+    ):
+        found = snap
+    if found is None and btmh and want_dig:
+        found = next(
+            (
+                (ev, b)
+                for ev, b in store.list_manifests_by_hf_or_repo(asset_type=None)
+                if primary_torrent_entry(b).get("btmh", "") == btmh
+                and manifest_digest(b) == want_dig
+            ),
+            None,
+        )
+    if found is not None:
+        return release_eligible(found[1], found[0].pubkey, trusted_crawlers=trusted_crawlers)
+    if require_manifest or is_dataset_repo(offer.get("repo")):
+        return False, "manifest not found locally"
+    return True, "ok"
+
+
 async def _load_manifest_and_meta(
     store: Store,
     offer: dict[str, Any],
@@ -1125,6 +1214,7 @@ async def _load_manifest_and_meta(
     paths: ShardBeePaths,
     relays: Sequence[str] = (),
     allow_loopback: bool = False,
+    trusted_crawlers: frozenset[str] = frozenset(),
 ) -> tuple[dict[str, Any], Any]:
     """Resolve the offer's exact manifest (snapshotted by digest), fetch via daemon BEP9/HTTP if absent, and ALWAYS verify (L14/N8/S7)."""
     btmh, want_dig = offer["btmh"], offer["manifest_digest"]
@@ -1145,7 +1235,7 @@ async def _load_manifest_and_meta(
         return next(
             (
                 (ev, body)
-                for ev, body in store.list_manifests_by_hf_or_repo()
+                for ev, body in store.list_manifests_by_hf_or_repo(asset_type=None)
                 if primary_torrent_entry(body).get("btmh", "") == btmh
                 and manifest_digest(body) == want_dig
             ),
@@ -1165,6 +1255,9 @@ async def _load_manifest_and_meta(
     if found is None:
         raise ValueError(f"verified manifest not found for btmh {btmh} (digest {want_dig[:12]})")
     ev_m, body = found
+    ok_ds, reason_ds = release_eligible(body, ev_m.pubkey, trusted_crawlers=trusted_crawlers)
+    if not ok_ds:
+        raise ValueError(reason_ds)
     store.save_bounty_manifest(want_dig, btmh, ev_m, body)
     tf = body.get("torrent_file") or {}
     raw: bytes | None = None
@@ -2167,7 +2260,68 @@ async def _serve_all_bounties(
     pending_accepts: dict[str, Event] = {}
     acked_accept_ids: set[str] = set()
     verified_ch_cache: dict[str, tuple[Event, dict[str, Any]] | None] = {}
+    cached_bids: set[str] = set()
+    cache_write_errors = 0
+    last_recovery_counts: dict[str, int] | None = None
+    cache_errs = (sqlite3.Error, OSError, ValueError, TypeError, OverflowError)
     soft: tuple[type[Exception], ...] = () if backend is None else (Exception,)
+
+    def _cached_rows(
+        offer: dict[str, Any],
+    ) -> dict[str, tuple[str, tuple[str, int, int, int, int, int]]]:
+        try:
+            return st.get_bounty_verified_files(str(offer["btmh"]), str(offer["manifest_digest"]))
+        except cache_errs:
+            return {}
+
+    def _cached_inventory(
+        rows: dict[str, tuple[str, tuple[str, int, int, int, int, int]]],
+        body: dict[str, Any],
+    ) -> dict[str, tuple[str, int, int, int, int, int]]:
+        out: dict[str, tuple[str, int, int, int, int, int]] = {}
+        for mf in body.get("files") or []:
+            rel, sha = mf.get("path"), mf.get("sha256")
+            if isinstance(rel, str) and isinstance(sha, str) and (row := rows.get(rel)) is not None:
+                if row[0] == sha:
+                    out[rel] = row[1]
+        return out
+
+    async def _verify_with_cache(
+        offer: dict[str, Any],
+        body: dict[str, Any],
+        meta: Any,
+        data_dir: Path | str,
+        inv: dict[str, tuple[str, int, int, int, int, int]] | None = None,
+    ) -> tuple[dict[str, tuple[str, int, int, int, int, int]], bool]:
+        nonlocal cache_write_errors
+        work_inv = _cached_inventory(_cached_rows(offer), body) if inv is None else dict(inv)
+        before = dict(work_inv)
+        verified = await asyncio.to_thread(
+            verify_full_safe_coverage,
+            data_dir,
+            meta,
+            body,
+            allow_symlinks=True,
+            check_sha256=True,
+            inventory=work_inv,
+        )
+        full_hit = bool(verified) and verified == before
+        if not full_hit:
+            sha_by_path = {
+                str(mf["path"]): str(mf["sha256"])
+                for mf in (body.get("files") or [])
+                if isinstance(mf.get("path"), str) and isinstance(mf.get("sha256"), str)
+            }
+            to_save = {
+                rel: (sha_by_path[rel], sig) for rel, sig in verified.items() if rel in sha_by_path
+            }
+            try:
+                st.replace_bounty_verified_files(
+                    str(offer["btmh"]), str(offer["manifest_digest"]), to_save
+                )
+            except cache_errs:
+                cache_write_errors += 1
+        return verified, full_hit
 
     def _skip(bid: str, reason: str) -> None:
         skipped_out.append({"bounty_id": bid, "reason": reason})
@@ -2235,6 +2389,8 @@ async def _serve_all_bounties(
     def _cur_now() -> float:
         return time.time() if a.now is None else float(a.now)
 
+    tc_set = parse_trusted_crawlers(getattr(a, "trusted_crawler", None))
+
     async def _register_served(
         bid: str,
         off_ev: Event,
@@ -2242,7 +2398,8 @@ async def _serve_all_bounties(
         *,
         inv_override: Any = None,
         allow_existing: bool = False,
-    ) -> bool:
+        warm_only: bool = False,
+    ) -> bool | None:
         if bid in served or (not allow_existing and len(served) >= max_bounties):
             return bid in served
         cur_t = _cur_now()
@@ -2268,6 +2425,11 @@ async def _serve_all_bounties(
         )
         if is_escrow_offer(offer) and not local_accepts:
             return False
+        cached_rows: dict[str, tuple[str, tuple[str, int, int, int, int, int]]] | None = None
+        if warm_only and inv_override is None:
+            cached_rows = _cached_rows(offer)
+            if not cached_rows:
+                return None
         if backend is not None:
             try:
                 body, meta, data_dir = await backend.resolve_release(offer, require_pieces=False)
@@ -2278,7 +2440,7 @@ async def _serve_all_bounties(
         else:
             try:
                 body, meta = await _load_manifest_and_meta(
-                    st, offer, paths=p, relays=relays, allow_loopback=lb
+                    st, offer, paths=p, relays=relays, allow_loopback=lb, trusted_crawlers=tc_set
                 )
             except (ValueError, RuntimeError, OSError):
                 return False
@@ -2288,19 +2450,20 @@ async def _serve_all_bounties(
                 if a.data_dir
                 else (Path(se["save_path"]) if se else p.torrents_dir / offer["btmh"])
             )
+        warm_inv: dict[str, tuple[str, int, int, int, int, int]] | None = None
+        if warm_only and inv_override is None:
+            assert cached_rows is not None
+            warm_inv = _cached_inventory(cached_rows, body)
+            if not warm_inv or not await asyncio.to_thread(
+                inventory_is_current, data_dir, meta, body, warm_inv
+            ):
+                return None
+        full_hit = False
         try:
-            inv = (
-                dict(inv_override)
-                if inv_override is not None
-                else await asyncio.to_thread(
-                    verify_full_safe_coverage,
-                    data_dir,
-                    meta,
-                    body,
-                    allow_symlinks=True,
-                    check_sha256=True,
-                )
-            )
+            if inv_override is not None:
+                inv = dict(inv_override)
+            else:
+                inv, full_hit = await _verify_with_cache(offer, body, meta, data_dir, inv=warm_inv)
         except (ProofError, OSError, *soft) as exc:
             if backend is not None and progress is not None:
                 progress("error", {"error_class": type(exc).__name__})
@@ -2335,6 +2498,8 @@ async def _serve_all_bounties(
             "fallback_payout": fallback_payout,
             "pending_resps": pending_resps,
         }
+        if allow_existing and inv_override is None and full_hit:
+            cached_bids.add(bid)
         register_retry_after.pop(bid, None)
         return True
 
@@ -2361,6 +2526,13 @@ async def _serve_all_bounties(
                 or offer.get("status") != "active"
                 or int(offer["end_at"]) <= now_s
                 or (not a.data_dir and st.has_adopted_partial(offer["btmh"]))
+                or (
+                    not backend.is_still_eligible(str(offer["btmh"]))
+                    if backend is not None
+                    else not _offer_eligible_in_store(
+                        st, offer, trusted_crawlers=tc_set, require_manifest=False
+                    )[0]
+                )
             ):
                 continue
             latest_sl = _latest_slot_for_me(bid_tag, off_ev.pubkey, offer)
@@ -2370,16 +2542,17 @@ async def _serve_all_bounties(
         return active - revoked_bids - dropped_bids
 
     async def _load_existing_enrolled() -> None:
+        nonlocal last_recovery_counts
         now_s = int(_cur_now())
-        now_m = time.monotonic()
+        waiting = 0
+        failed = 0
+        deferred: list[tuple[str, Event, dict[str, Any]]] = []
         my_accept_bids: set[str] = set()
         for acc_ev in st.list_bounty_events(kind=KIND_BOUNTY_ACCEPT):
             if acc_ev.pubkey == kp.pubkey_hex and (bid_tag := _bounty_tag(acc_ev)):
                 my_accept_bids.add(bid_tag)
         for bid in sorted(my_accept_bids):
             if bid in served or bid in revoked_bids or bid in dropped_bids:
-                continue
-            if now_m < register_retry_after.get(bid, 0.0):
                 continue
             offers = _verified_bounty(
                 st, KIND_BOUNTY_OFFER, verify_bounty_offer, bounty_id=bid, expected_pk=single_sp
@@ -2393,12 +2566,65 @@ async def _serve_all_bounties(
                 continue
             if int(offer["end_at"]) + int(offer.get("challenge_deadline_s", 30)) + 60 < now_s:
                 continue
-            if backend is not None and not backend.is_still_eligible(str(offer["btmh"])):
+            if time.monotonic() < register_retry_after.get(bid, 0.0):
+                failed += 1
                 continue
-            if not await _register_served(bid, off_ev, offer, allow_existing=True) and (
-                bid not in revoked_bids and bid not in dropped_bids
+            if backend is not None and not backend.is_still_eligible(str(offer["btmh"])):
+                waiting += 1
+                continue
+            if (
+                backend is None
+                and not _offer_eligible_in_store(
+                    st, offer, trusted_crawlers=tc_set, require_manifest=False
+                )[0]
             ):
-                register_retry_after[bid] = now_m + _SERVE_REGISTER_BACKOFF_S
+                continue
+            res = await _register_served(bid, off_ev, offer, allow_existing=True, warm_only=True)
+            if res is None:
+                deferred.append((bid, off_ev, offer))
+            elif res is False and bid not in revoked_bids and bid not in dropped_bids:
+                register_retry_after[bid] = time.monotonic() + _SERVE_REGISTER_BACKOFF_S
+                failed += 1
+        for bid, off_ev, offer in deferred:
+            if bid in served or bid in revoked_bids or bid in dropped_bids:
+                continue
+            if int(offer["end_at"]) + int(offer.get("challenge_deadline_s", 30)) + 60 < int(
+                _cur_now()
+            ):
+                continue
+            if backend is not None and not backend.is_still_eligible(str(offer["btmh"])):
+                waiting += 1
+                continue
+            if (
+                backend is None
+                and not _offer_eligible_in_store(
+                    st, offer, trusted_crawlers=tc_set, require_manifest=False
+                )[0]
+            ):
+                continue
+            res = await _register_served(bid, off_ev, offer, allow_existing=True, warm_only=False)
+            if res is False and bid not in revoked_bids and bid not in dropped_bids:
+                register_retry_after[bid] = time.monotonic() + _SERVE_REGISTER_BACKOFF_S
+                failed += 1
+        if backend is not None:
+            ready = sum(
+                1
+                for entry in served.values()
+                if backend.is_still_eligible(str(entry["offer"]["btmh"]))
+            )
+            waiting += len(served) - ready
+        else:
+            ready = len(served)
+        counts = {
+            "registered": ready,
+            "cached": len(cached_bids),
+            "waiting": waiting,
+            "failed": failed,
+            "cache_write_errors": cache_write_errors,
+        }
+        if progress is not None and counts != last_recovery_counts:
+            last_recovery_counts = dict(counts)
+            progress("recovery", dict(counts))
 
     async def _retry_unacked_accepts(rp: RelayPool | None) -> None:
         if rp is None:
@@ -2507,6 +2733,14 @@ async def _serve_all_bounties(
                 continue
             if not _offer_trusted(off_ev, offer):
                 continue
+            if backend is None:
+                ok_ds, reason_ds = _offer_eligible_in_store(
+                    st, offer, trusted_crawlers=tc_set, require_manifest=False
+                )
+                if not ok_ds:
+                    _skip(bid, reason_ds)
+                    perm_rejected_offers.add(bid)
+                    continue
             esc = get_offer_settlement(offer)
             if esc is None:
                 continue
@@ -2533,7 +2767,12 @@ async def _serve_all_bounties(
                     body, meta, data_dir = await backend.resolve_release(offer, require_pieces=True)
                 else:
                     body, meta = await _load_manifest_and_meta(
-                        st, offer, paths=p, relays=relays, allow_loopback=lb
+                        st,
+                        offer,
+                        paths=p,
+                        relays=relays,
+                        allow_loopback=lb,
+                        trusted_crawlers=tc_set,
                     )
                     se = st.get_seeding_entry(offer["btmh"])
                     data_dir = (
@@ -2541,14 +2780,7 @@ async def _serve_all_bounties(
                         if a.data_dir
                         else (Path(se["save_path"]) if se else p.torrents_dir / offer["btmh"])
                     )
-                verified_inv = await asyncio.to_thread(
-                    verify_full_safe_coverage,
-                    data_dir,
-                    meta,
-                    body,
-                    allow_symlinks=True,
-                    check_sha256=True,
-                )
+                verified_inv, _ = await _verify_with_cache(offer, body, meta, data_dir)
             except (ProofError, ValueError, RuntimeError, OSError, *soft) as exc:
                 _skip(bid, f"coverage check failed: {exc}")
                 _record_transient_retry(bid, now_t)
@@ -2861,6 +3093,7 @@ def _cmd_bounty(a: argparse.Namespace) -> int:
     p = get_paths(a.home)
     lb = bool(getattr(a, "allow_loopback", False))
     relays = _resolve_cli_relays(a, p).relays
+    tc_set = parse_trusted_crawlers(getattr(a, "trusted_crawler", None))
     p.ensure_dirs()
 
     async def _run() -> int:
@@ -2877,6 +3110,9 @@ def _cmd_bounty(a: argparse.Namespace) -> int:
                     ev_m, body = await Index(st, pool).resolve_revision(
                         res.pubkey, res.repo, a.revision
                     )
+                ok_ds, reason_ds = release_eligible(body, ev_m.pubkey, trusted_crawlers=tc_set)
+                if not ok_ds:
+                    raise ValueError(reason_ds)
                 if is_ext_btv1_manifest(body) or not (
                     m_btmh := primary_torrent_entry(body).get("btmh", "")
                 ):
@@ -3036,6 +3272,8 @@ def _cmd_bounty(a: argparse.Namespace) -> int:
                         body,
                         manifest_event_id=ev_m.id,
                         torrent_bytes=stored_tor,
+                        manifest_pubkey=ev_m.pubkey,
+                        trusted_crawlers=tc_set,
                     )
                     if not elig.eligible:
                         raise ValueError(
@@ -3059,6 +3297,8 @@ def _cmd_bounty(a: argparse.Namespace) -> int:
                             threshold=pub_cfg.threshold,
                             contract=contract_addr,
                             torrent_bytes=stored_tor,
+                            manifest_pubkey=ev_m.pubkey,
+                            trusted_crawlers=tc_set,
                         )
                     except DonationRecipeError as exc:
                         raise ValueError(str(exc)) from exc
@@ -3340,6 +3580,12 @@ def _cmd_bounty(a: argparse.Namespace) -> int:
                     if ev_cand.kind == KIND_BOUNTY_OFFER:
                         off_b = verify_bounty_offer(ev_cand, expected_pubkey=kp.pubkey_hex)
                         _validate_escrow_offer(off_b)
+                        ok_ds, reason_ds = _offer_eligible_in_store(
+                            st, off_b, trusted_crawlers=tc_set
+                        )
+                        if not ok_ds:
+                            print(f"error: {reason_ds}", file=sys.stderr)
+                            return 1
                         rpc_url = getattr(a, "rpc_url", None)
                         if not rpc_url:
                             print(
@@ -3357,7 +3603,13 @@ def _cmd_bounty(a: argparse.Namespace) -> int:
                             )
                             return 1
                     elif ev_cand.kind == KIND_BOUNTY_ACCEPT:
-                        _require_offer(st, a.bounty_id)
+                        _, acc_off = _require_offer(st, a.bounty_id)
+                        ok_ds, reason_ds = _offer_eligible_in_store(
+                            st, acc_off, trusted_crawlers=tc_set
+                        )
+                        if not ok_ds:
+                            print(f"error: {reason_ds}", file=sys.stderr)
+                            return 1
                 acked = await _pub_bounty(relays, evs, allow_loopback=lb)
                 pub_ids = [e.id for e in evs if acked.get(e.id)]
                 pend_ids = [e.id for e in evs if not acked.get(e.id)]
@@ -3371,6 +3623,9 @@ def _cmd_bounty(a: argparse.Namespace) -> int:
                         body
                         for _, body in _verified_bounty(st, KIND_BOUNTY_OFFER, verify_bounty_offer)
                         if _is_supported_escrow_offer(body)
+                        and _offer_eligible_in_store(
+                            st, body, trusted_crawlers=tc_set, require_manifest=False
+                        )[0]
                     ]
                 )
 
@@ -3466,6 +3721,12 @@ def _cmd_bounty(a: argparse.Namespace) -> int:
                 off_ev, offer = _require_offer(
                     st, a.bounty_id, _parse_sponsor_pk(getattr(a, "sponsor", None))
                 )
+                ok_ds, reason_ds = _offer_eligible_in_store(
+                    st, offer, trusted_crawlers=tc_set, require_manifest=False
+                )
+                if not ok_ds:
+                    print(f"error: {reason_ds}", file=sys.stderr)
+                    return 1
                 payout_addr_arg = a.payout_address
                 if (esc_e := get_offer_settlement(offer)) is not None:
                     try:
@@ -3685,7 +3946,7 @@ def _cmd_bounty(a: argparse.Namespace) -> int:
                     print(bind_err, file=sys.stderr)
                     return 1
                 body, meta = await _load_manifest_and_meta(
-                    st, offer, paths=p, relays=relays, allow_loopback=lb
+                    st, offer, paths=p, relays=relays, allow_loopback=lb, trusted_crawlers=tc_set
                 )
                 se = st.get_seeding_entry(offer["btmh"])
                 if not a.data_dir and st.has_adopted_partial(offer["btmh"]):
@@ -3973,7 +4234,12 @@ def _cmd_bounty(a: argparse.Namespace) -> int:
                         None if assign_only else _escrow.load_verifier_privkey(p.config_dir)
                     )
                     body, meta = await _load_manifest_and_meta(
-                        st, offer, paths=p, relays=relays, allow_loopback=lb
+                        st,
+                        offer,
+                        paths=p,
+                        relays=relays,
+                        allow_loopback=lb,
+                        trusted_crawlers=tc_set,
                     )
                     now = int(time.time()) if a.now is None else int(a.now)
                     with PaymentLedger(p.ledger_path) as led:
@@ -5164,6 +5430,7 @@ def build_parser() -> argparse.ArgumentParser:
     pd.add_argument(
         "--enable-dht", action="store_true", help="Enable BitTorrent DHT for public peer discovery"
     )
+    add_trusted_crawler_arg(pd)
     pd.set_defaults(func=_cmd_daemon)
 
     psb = sub.add_parser(
@@ -5173,13 +5440,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     psb.add_argument(
         "--max-disk",
-        required=True,
-        help="Logical disk quota (e.g. 2TB, 2TiB, 500GB, 500GiB)",
+        default=None,
+        help="Logical disk quota (e.g. 2TB, 2TiB, 500GB, 500GiB) (required to run the seedbox)",
     )
     psb.add_argument(
         "--data-dir",
-        required=True,
-        help="Existing HDD directory for weight payloads (refuses to run if unmounted/missing)",
+        default=None,
+        help="Existing HDD directory for weight payloads (refuses to run if unmounted/missing) (required to run the seedbox)",
     )
     psb.add_argument(
         "--state-dir",
@@ -5268,7 +5535,17 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Active bounty enrollment limit (default: 25; requires --earn)",
     )
+    add_trusted_crawler_arg(psb)
     psb.set_defaults(func=_cmd_seedbox)
+    psb_sub = psb.add_subparsers(dest="seedbox_cmd")
+    psb_st = psb_sub.add_parser(
+        "status",
+        help="Show download and seeding progress of the running seedbox",
+    )
+    psb_st.add_argument("status_filter", nargs="?", default=None, metavar="FILTER")
+    psb_st.add_argument("--state-dir", default=argparse.SUPPRESS)
+    psb_st.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    psb_st.set_defaults(func=_cmd_seedbox_status)
 
     pui = sub.add_parser("ui", help="Open the local daemon Web UI")
     pui.add_argument(
@@ -5292,18 +5569,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="Extra tracker announce URL (repeatable; ShardBee's tracker is always included)",
     )
     pp.add_argument("--web-seed", action="append")
+    pp.add_argument("--dataset", action="store_true", help="Publish directory as a dataset")
+    add_trusted_crawler_arg(pp)
     pp.set_defaults(func=_cmd_publish)
     pimp = sub.add_parser("import", help="Import models").add_subparsers(
         dest="import_src", required=True
     )
-    pi = pimp.add_parser("hf", parents=[net], help="Import an HF model revision")
+    pi = pimp.add_parser("hf", parents=[net], help="Import an HF model or dataset revision")
     pi.add_argument("spec")
+    pi.add_argument("--dataset", action="store_true", help="Import an HF dataset revision")
     pi.add_argument("--hf-base", default=DEFAULT_HF_ENDPOINT)
     pi.add_argument("--pf-api", default=DEFAULT_PF_API)
     pi.add_argument("--no-pf", action="store_true")
     pi.add_argument("--of-api", default=None)
     pi.add_argument("--no-of", action="store_true")
     pi.add_argument("--prefer", choices=("pf", "of"), default=None)
+    add_trusted_crawler_arg(pi)
     pi.add_argument(
         "--tracker",
         action="append",
@@ -5465,10 +5746,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Catalog HTTPS base URL used in managed mode to confirm non-inline .torrent availability (also SHARDBEE_CATALOG_URL)",
     )
+    add_trusted_crawler_arg(pbc)
     pbc.set_defaults(func=_cmd_bounty)
-    pb.add_parser("list", parents=[net], help="List known bounty offers").set_defaults(
-        func=_cmd_bounty
-    )
+    pbl = pb.add_parser("list", parents=[net], help="List known bounty offers")
+    add_trusted_crawler_arg(pbl)
+    pbl.set_defaults(func=_cmd_bounty)
     pbsug = pb.add_parser(
         "suggest",
         parents=[net],
@@ -5489,6 +5771,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="EVM JSON-RPC URL to verify on-chain funding before publishing",
     )
+    add_trusted_crawler_arg(pbp)
     pbp.set_defaults(func=_cmd_bounty)
     pbe = pb.add_parser(
         "enroll",
@@ -5505,6 +5788,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional EVM JSON-RPC URL to verify on-chain escrow funding before enrolling",
     )
+    add_trusted_crawler_arg(pbe)
     pbe.set_defaults(func=_cmd_bounty)
     pbs = pb.add_parser(
         "serve",
@@ -5572,6 +5856,7 @@ def build_parser() -> argparse.ArgumentParser:
     pbs.add_argument("--watch", action="store_true")
     pbs.add_argument("--poll-interval", type=float, default=2.0)
     pbs.add_argument("--max-seconds", type=float, default=0.0)
+    add_trusted_crawler_arg(pbs)
     pbs.set_defaults(func=_cmd_bounty)
     pbv = pb.add_parser(
         "verify",
@@ -5595,6 +5880,7 @@ def build_parser() -> argparse.ArgumentParser:
     pbv.add_argument("--jitter-s", type=float, default=None)
     pbv.add_argument("--issue-only", action="store_true")
     pbv.add_argument("--evaluate-only", action="store_true")
+    add_trusted_crawler_arg(pbv)
     pbv.set_defaults(func=_cmd_bounty)
     pbvo = pb.add_parser(
         "vouchers",
@@ -5780,6 +6066,7 @@ def build_parser() -> argparse.ArgumentParser:
     pcur_pin_sub = pcur_pin.add_subparsers(dest="curate_op", required=True)
     pcur_pin_add = pcur_pin_sub.add_parser("add", parents=[cur_leaf], help="Add seedbox pin")
     pcur_pin_add.add_argument("target", help="btih (40-hex), btmh (64-hex), or repo path")
+    add_trusted_crawler_arg(pcur_pin_add)
     pcur_pin_add.set_defaults(func=_cmd_curate)
     pcur_pin_rm = pcur_pin_sub.add_parser("rm", parents=[cur_leaf], help="Remove seedbox pin")
     pcur_pin_rm.add_argument("target", help="btih (40-hex), btmh (64-hex), or repo path")
@@ -5820,6 +6107,16 @@ def build_parser() -> argparse.ArgumentParser:
     pcur_rej.add_argument("--reason", default=None, help="Optional rejection reason")
     pcur_rej.set_defaults(func=_cmd_curate)
 
+    for ds_cmd, ds_help in (
+        ("approve-dataset", "Approve a dataset revision for catalog listing via Kind 33012"),
+        ("reject-dataset", "Reject/hide a dataset revision from catalog listing via Kind 33012"),
+    ):
+        pcur_ds = pcur_sub.add_parser(ds_cmd, parents=[cur_leaf], help=ds_help)
+        pcur_ds.add_argument("target", help="Dataset target: <npub>/datasets/<org>/<name>")
+        pcur_ds.add_argument("--revision", required=True, help="40-hex dataset revision")
+        pcur_ds.add_argument("--reason", default=None, help="Optional short audit note")
+        pcur_ds.set_defaults(func=_cmd_curate)
+
     pcur_ihf = pcur_sub.add_parser(
         "import-hf",
         parents=[cur_leaf],
@@ -5851,6 +6148,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Seconds between status polls with --wait (default: 2.0)",
     )
     pcur_ihf.set_defaults(func=_cmd_curate)
+
+    pcur_cds = pcur_sub.add_parser(
+        "clear-dataset-imports",
+        parents=[cur_leaf],
+        help="Remove dataset requests from shardbee:curator:hf-imports while keeping model requests",
+    )
+    pcur_cds.set_defaults(func=_cmd_curate)
 
     pcur_st = pcur_sub.add_parser(
         "status", parents=[cur_leaf], help="Show crawler review, decision, HF job & budget status"
@@ -6098,6 +6402,73 @@ def _cmd_curate(a: argparse.Namespace) -> int:
                     return body
             elif cmd == "pin":
                 pin_val = validate_seedbox_pin(a.target)
+                if op == "add":
+                    tc_set = parse_trusted_crawlers(getattr(a, "trusted_crawler", None))
+                    low_pin = pin_val.lower()
+                    is_hex40 = len(low_pin) == 40 and all(c in "0123456789abcdef" for c in low_pin)
+                    is_hex64 = len(low_pin) == 64 and all(c in "0123456789abcdef" for c in low_pin)
+                    if is_dataset_repo(pin_val) or is_hex40 or is_hex64:
+
+                        async def _collect_pin_manifests() -> list[tuple[Event, dict[str, Any]]]:
+                            def _pin_matches(b: dict[str, Any]) -> bool:
+                                p0 = primary_torrent_entry(b)
+                                return (
+                                    (is_dataset_repo(pin_val) and b.get("repo") == pin_val)
+                                    or (is_hex40 and str(p0.get("btih", "")).lower() == low_pin)
+                                    or (is_hex64 and str(p0.get("btmh", "")).lower() == low_pin)
+                                )
+
+                            found_evs: dict[str, tuple[Event, dict[str, Any]]] = {}
+                            if paths.db_path.is_file():
+                                with open_store(paths.db_path) as st_p:
+                                    for ev_s, b_s in st_p.list_manifests_by_hf_or_repo(
+                                        asset_type=None
+                                    ):
+                                        if _pin_matches(b_s):
+                                            found_evs[ev_s.id] = (ev_s, b_s)
+                            if relays:
+                                flt: dict[str, Any] = {"kinds": [KIND_MANIFEST]}
+                                if is_dataset_repo(pin_val):
+                                    flt["#t"] = [f"repo:{pin_val}"]
+                                elif is_hex40:
+                                    flt["#x"] = [low_pin]
+                                else:
+                                    flt["#i"] = [f"btmh:{low_pin}"]
+                                async with RelayPool(
+                                    relays, timeout=timeout, allow_loopback=allow_loopback
+                                ) as pool:
+                                    for ev_r in await pool.query([flt]):
+                                        if ev_r.id in found_evs:
+                                            continue
+                                        try:
+                                            b_r = verify_manifest_event(ev_r)
+                                        except (ManifestError, safety.SafetyError, ValueError):
+                                            continue
+                                        if _pin_matches(b_r):
+                                            found_evs[ev_r.id] = (ev_r, b_r)
+                            return list(found_evs.values())
+
+                        matched = asyncio.run(_collect_pin_manifests())
+                        ds_matches = [(ev_m, b_m) for ev_m, b_m in matched if is_dataset_body(b_m)]
+                        model_matches = [
+                            (ev_m, b_m) for ev_m, b_m in matched if not is_dataset_body(b_m)
+                        ]
+                        if is_dataset_repo(pin_val) or (ds_matches and not model_matches):
+                            eligible_found = False
+                            last_reason = "no eligible dataset release found"
+                            for ev_m, b_m in ds_matches:
+                                ok_e, rsn_e = release_eligible(
+                                    b_m, ev_m.pubkey, trusted_crawlers=tc_set
+                                )
+                                if ok_e:
+                                    eligible_found = True
+                                    break
+                                last_reason = rsn_e
+                            if not eligible_found:
+                                return _curate_err(
+                                    f"this dataset can't be pinned: {last_reason}",
+                                    as_json=as_json,
+                                )
 
                 def _mutate_trust(body: dict[str, Any]) -> dict[str, Any]:
                     cur_pins = list(body.get("seedbox_pins") or ())
@@ -6516,8 +6887,198 @@ def _cmd_curate(a: argparse.Namespace) -> int:
             )
             return 0
 
+        if cmd in ("approve-dataset", "reject-dataset"):
+            kp = load_keypair(paths)
+            raw_target = str(getattr(a, "target", "")).strip()
+            if "/" not in raw_target:
+                return _curate_err(
+                    "dataset target must be <npub>/datasets/<org>/<name>", as_json=as_json
+                )
+            pub_part, repo = raw_target.split("/", 1)
+            pub_hex = parse_pubkey_hex(pub_part)
+            if not is_dataset_repo(repo):
+                return _curate_err(
+                    "dataset target repo must start with 'datasets/'", as_json=as_json
+                )
+            segs = safety.validate_rel_path(repo)
+            if len(segs) not in (2, 3):
+                return _curate_err(
+                    "dataset target repo must be datasets/<slug> or datasets/<org>/<name>",
+                    as_json=as_json,
+                )
+            rev = str(getattr(a, "revision", "")).strip().lower()
+            if len(rev) != 40 or any(c not in "0123456789abcdef" for c in rev):
+                return _curate_err("--revision must be a 40-hex revision", as_json=as_json)
+
+            async def _fetch_ds_manifest() -> tuple[Event, dict[str, Any]]:
+                async with RelayPool(
+                    relays, timeout=timeout, allow_loopback=allow_loopback
+                ) as pool:
+                    evs = await pool.query(
+                        [
+                            {
+                                "kinds": [KIND_MANIFEST],
+                                "authors": [pub_hex],
+                                "#d": [f"{repo}@{rev}"],
+                            }
+                        ]
+                    )
+                winner: tuple[Event, dict[str, Any]] | None = None
+                for ev in evs:
+                    if ev.pubkey != pub_hex:
+                        continue
+                    try:
+                        body = verify_manifest_event(ev, expected_pubkey=pub_hex)
+                    except (ManifestError, safety.SafetyError, ValueError):
+                        continue
+                    if (
+                        manifest_asset_type(body) != "dataset"
+                        or body.get("repo") != repo
+                        or body.get("revision") != rev
+                    ):
+                        continue
+                    if winner is None or select_winning_event(winner[0], ev) is ev:
+                        winner = (ev, body)
+                if winner is None:
+                    raise CuratorError(
+                        f"verified dataset manifest not found on relays for {pub_part}/{repo}@{rev}"
+                    )
+                return winner
+
+            _m_ev, m_body = asyncio.run(_fetch_ds_manifest())
+            btih = str(primary_torrent_entry(m_body)["btih"]).lower()
+            digest = manifest_digest(m_body)
+            lic = str(m_body.get("license") or "")
+            lic_open = is_open_dataset_license(lic)
+            total_bytes = sum(int(f["size"]) for f in (m_body.get("files") or ()))
+            file_count = len(m_body.get("files") or ())
+            action = "approve" if cmd == "approve-dataset" else "reject"
+            reason_str = (getattr(a, "reason", None) or "").strip() or None
+            target_key = (pub_hex, btih, digest)
+
+            def _mutate_ds_review(body: dict[str, Any]) -> dict[str, Any]:
+                decs = list(body.get("decisions") or ())
+                prev_ts = 0
+                kept: list[dict[str, Any]] = []
+                for d in decs:
+                    k = (
+                        str(d.get("crawler", "")).lower(),
+                        str(d.get("btih", "")).lower(),
+                        str(d.get("candidate_sha256", "")).lower(),
+                    )
+                    if k == target_key:
+                        prev_ts = max(prev_ts, int(d.get("decided_at", 0)))
+                    else:
+                        kept.append(d)
+                decided_at = max(prev_ts + 1, int(time.time())) if prev_ts > 0 else int(time.time())
+                new_dec: dict[str, Any] = {
+                    "crawler": pub_hex,
+                    "btih": btih,
+                    "candidate_sha256": digest,
+                    "repo": repo,
+                    "action": action,
+                    "decided_at": decided_at,
+                }
+                if reason_str is not None:
+                    new_dec["reason"] = reason_str
+                kept.append(new_dec)
+                body["decisions"] = kept
+                return body
+
+            pub_npub = format_npub_short(pub_hex)
+            lic_status = "open" if lic_open else "contested"
+            if not as_json:
+                print(f"Publisher: {pub_npub} ({pub_hex})")
+                print(f"Repo:      {repo}@{rev}")
+                print(f"License:   {lic} ({lic_status})")
+                print(f"Size:      {total_bytes} bytes ({file_count} files)")
+                print(f"Digest:    {digest}")
+
+            res = asyncio.run(
+                rmw_curator_document(
+                    kp,
+                    CURATOR_REVIEW_D,
+                    _mutate_ds_review,
+                    relays=relays,
+                    home=home_opt,
+                    init=init_doc,
+                    dry_run=dry_run,
+                    allow_loopback=allow_loopback,
+                    timeout=timeout,
+                )
+            )
+            out = {
+                "ok": True,
+                "action": action,
+                "publisher": pub_hex,
+                "publisher_npub": pub_npub,
+                "repo": repo,
+                "revision": rev,
+                "license": lic,
+                "license_status": lic_status,
+                "total_bytes": total_bytes,
+                "file_count": file_count,
+                "btih": btih,
+                "manifest_digest": digest,
+                **_curate_publish_dict(res),
+            }
+            if as_json:
+                return _jprint(out)
+            prefix = "[dry-run] " if dry_run else ""
+            print(f"{prefix}{action}-dataset -> event={res.event.id[:12]}")
+            return 0
+
+        if cmd == "clear-dataset-imports":
+            kp = load_keypair(paths)
+            removed_box: list[dict[str, Any]] = []
+
+            def _mutate_clear_ds(body: dict[str, Any]) -> dict[str, Any]:
+                kept: list[dict[str, Any]] = []
+                for r in list(body.get("requests") or ()):
+                    if is_dataset_repo(str(r.get("repo", ""))):
+                        removed_box.append(dict(r))
+                    else:
+                        kept.append(r)
+                body["requests"] = kept
+                return body
+
+            res = asyncio.run(
+                rmw_curator_document(
+                    kp,
+                    CURATOR_HF_IMPORTS_D,
+                    _mutate_clear_ds,
+                    relays=relays,
+                    home=home_opt,
+                    init=init_doc,
+                    dry_run=dry_run,
+                    allow_loopback=allow_loopback,
+                    timeout=timeout,
+                )
+            )
+            out = {
+                "ok": True,
+                "removed_count": len(removed_box),
+                "removed": removed_box,
+                "remaining_count": len(res.body.get("requests") or ()),
+                **_curate_publish_dict(res),
+            }
+            if as_json:
+                return _jprint(out)
+            prefix = "[dry-run] " if dry_run else ""
+            print(
+                f"{prefix}removed {len(removed_box)} dataset import request(s), "
+                f"kept {out['remaining_count']} model request(s) -> event={res.event.id[:12]}"
+            )
+            return 0
+
         if cmd == "import-hf":
             kp = load_keypair(paths)
+            want_pin = bool(getattr(a, "pin", False))
+            if want_pin and is_dataset_repo(str(getattr(a, "spec", "")).strip()):
+                return _curate_err(
+                    "datasets can't be pinned while importing; pin it after it is published",
+                    as_json=as_json,
+                )
             repo, revision = _curate_parse_hf_spec(a.spec)
             max_size_gb: int | None = None
             if getattr(a, "max_size", None) is not None:

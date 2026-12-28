@@ -37,6 +37,7 @@ def test_absent_old_copy_strings_and_banned_terms() -> None:
     targets = {
         "catalog.js": (STATIC_DIR / "catalog.js").read_text(encoding="utf-8"),
         "donate.js": (STATIC_DIR / "donate.js").read_text(encoding="utf-8"),
+        "claim.js": (STATIC_DIR / "claim.js").read_text(encoding="utf-8"),
         "server.py": (CATALOG_DIR / "server.py").read_text(encoding="utf-8"),
     }
     case_sensitive_absent = (
@@ -68,10 +69,10 @@ def test_absent_old_copy_strings_and_banned_terms() -> None:
         assert "`" not in src, f"literal markdown backtick found in {name}"
 
     expected_format_text = (
-        "ShardBee accepts .safetensors, .gguf and .basalt weights, and .npz files containing only "
-        "numeric arrays. When publishing or importing from Hugging Face, ShardBee checks the file "
-        "structure. External torrent listings can describe files whose contents ShardBee hasn't "
-        "inspected. These checks don't tell you whether a model is safe or good."
+        "ShardBee accepts .safetensors (including .st), .gguf and .basalt weights, and .npz files "
+        "containing only numeric arrays. When publishing or importing from Hugging Face, ShardBee "
+        "checks the file structure. External torrent listings can describe files whose contents "
+        "ShardBee hasn't inspected. These checks don't tell you whether a model is safe or good."
     )
     assert expected_format_text in targets["catalog.js"]
     assert expected_format_text in targets["server.py"]
@@ -87,6 +88,33 @@ def test_absent_old_copy_strings_and_banned_terms() -> None:
         low = src.lower()
         assert banned not in low, f"disallowed enrollment term in {name}"
         assert ("un" + "audited") not in low, f"disallowed word in {name}"
+
+
+def test_claim_js_static_lint() -> None:
+    js_src = (STATIC_DIR / "claim.js").read_text(encoding="utf-8")
+    for bad in (
+        "innerHTML",
+        "outerHTML",
+        "insertAdjacentHTML",
+        "document.write",
+        "eval(",
+        "new Function",
+        "javascript:",
+        "openface.co",
+        "http://",
+        "https://",
+        "style:",
+        ".style.",
+        "styleWidth",
+        "<form",
+    ):
+        assert bad not in js_src, f"forbidden pattern {bad!r} in claim.js"
+    assert "unaudited" not in js_src.lower()
+    css_src = (STATIC_DIR / "catalog.css").read_text(encoding="utf-8")
+    assert (
+        ".claim-host .trust-note, .claim-host .donate-status { overflow-wrap: anywhere; }"
+        in css_src
+    )
 
 
 def test_claim_reclaim_wording_and_frozen_pins() -> None:
@@ -107,6 +135,40 @@ def test_claim_reclaim_wording_and_frozen_pins() -> None:
     assert 'rest.startsWith("escrow status ")' in catalog_js
     assert '"slots unknown"' in catalog_js
     assert "Demo Catalog" in server_py
+
+    # Dataset section 8 exact copy pins in catalog.js and server.py
+    for exact in (
+        "Data for training and testing AI, shared over BitTorrent. Each release is signed by its publisher.",
+        "Published by an independent publisher. ShardBee doesn't seed or fund this dataset.",
+        "The trackers we checked reported no seeders. Your torrent app may have trouble downloading this dataset.",
+        "After downloading, use the folder that the command prints.",
+        "Open magnet link",
+        "Download .torrent",
+        "Download with ShardBee",
+        "Load in Python",
+        "No datasets yet.",
+        "No datasets match your search.",
+        "Dataset not found",
+        "Search datasets by name or license",
+        "All formats",
+        "Open licenses",
+        "Other licenses",
+        "Browse datasets →",
+        "View dataset",
+        "Earning on datasets from your own computer isn't available yet. You can still download this dataset with the command above.",
+    ):
+        assert exact in catalog_js, f"missing exact dataset copy in catalog.js: {exact!r}"
+    assert (
+        "Earning on datasets from your own computer isn't available yet. "
+        "You can still download this dataset with the command above." in server_py
+    )
+    assert "Download the dataset with ShardBee, then keep it seeding." not in catalog_js
+    assert "Download the dataset with ShardBee, then keep it seeding." not in server_py
+    assert (
+        "Browse datasets shared over BitTorrent. Each release is signed by its publisher."
+        in server_py
+    )
+    assert "Download it over BitTorrent." in server_py
 
 
 def test_tagline_in_noscript_html_and_rendered_spa_hero() -> None:

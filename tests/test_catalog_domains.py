@@ -1276,3 +1276,292 @@ def test_healthz_domain_checks_states_privacy_readyz_and_off_inert(
                 srv_on.close()
 
     asyncio.run(_run())
+
+
+def test_named_claim_lifecycle_rate_limit_old_helper_bare_profile_and_replay() -> None:
+    kp_a = demo_keypair("named-alice")
+    kp_b = demo_keypair("named-bob")
+    kp_r = demo_keypair("named-root")
+    kp_other = demo_keypair("named-other")
+    kp_bare = demo_keypair("named-bare")
+    kp_nest = demo_keypair("named-nested")
+    kp_next = demo_keypair("named-after-nested")
+
+    # 1. Named claim gets a badge, survives transient within 24h, loses it at once on key mismatch.
+    now = [float(_BASE_TS)]
+    fetch_map: dict[str, nip05.Nip05Result] = {
+        "alice@example.org": nip05.Nip05Result("found", kp_a.pubkey_hex, "ok"),
+    }
+
+    async def _run_lifecycle() -> None:
+        async with FakeRelay() as relay:
+            store = open_catalog_store(":memory:", mode="live")
+            cfg = CatalogConfig(
+                mode="live",
+                relays=(relay.url,),
+                allow_loopback=True,
+                verify_publisher_domains=True,
+            )
+            idx = CatalogIndexer(store, cfg, clock=lambda: now[0])
+            _seed_publisher(idx, kp_a, "org/alice-model", created_at=_BASE_TS - 100)
+            _seed_publisher(idx, kp_bare, "org/bare-model", created_at=_BASE_TS - 100)
+            _seed_publisher(idx, kp_nest, "org/nest-model", created_at=_BASE_TS - 100)
+            _seed_publisher(idx, kp_next, "org/next-model", created_at=_BASE_TS - 100)
+
+            relay.inject_event(
+                sign_event(kp_a, 0, json.dumps({"nip05": "Alice@Example.ORG"}), created_at=_BASE_TS)
+            )
+            # Signed profile with a bare domain gives no claim.
+            relay.inject_event(
+                sign_event(kp_bare, 0, json.dumps({"nip05": "bare.example"}), created_at=_BASE_TS)
+            )
+            # Deeply nested JSON profile gives no claim, and next profile is still processed.
+            deep = "[" * 5000 + "]" * 5000
+            relay.inject_event(sign_event(kp_nest, 0, deep, created_at=_BASE_TS))
+            relay.inject_event(
+                sign_event(
+                    kp_next, 0, json.dumps({"nip05": "carol@other.example"}), created_at=_BASE_TS
+                )
+            )
+            fetch_map["carol@other.example"] = nip05.Nip05Result("found", kp_next.pubkey_hex, "ok")
+
+            fetched: list[str] = []
+
+            def _fetch(claim: str) -> nip05.Nip05Result:
+                fetched.append(claim)
+                return fetch_map.get(claim, nip05.Nip05Result("absent", None, "absent"))
+
+            v = DomainVerifier(store, idx, cfg, clock=lambda: now[0], fetcher=_fetch)
+            try:
+                await v.tick()
+                assert idx.verified_claim_for(kp_a.pubkey_hex) == "alice@example.org"
+                assert idx.verified_domain_for(kp_a.pubkey_hex) is None
+                assert idx.verified_claim_for(kp_bare.pubkey_hex) is None
+                assert idx.verified_claim_for(kp_nest.pubkey_hex) is None
+                assert idx.verified_claim_for(kp_next.pubkey_hex) == "carol@other.example"
+                assert "bare.example" not in fetched
+
+                # Transient failure within 24h grace keeps the badge.
+                now[0] += RECHECK_S + 10
+                fetch_map["alice@example.org"] = nip05.Nip05Result(
+                    "transient", None, "http_status", error_class="http_status"
+                )
+                await v.tick()
+                assert idx.verified_claim_for(kp_a.pubkey_hex) == "alice@example.org"
+
+                # Key mismatch removes the badge immediately.
+                now[0] += RETRY_S + 10
+                fetch_map["alice@example.org"] = nip05.Nip05Result("found", kp_b.pubkey_hex, "ok")
+                await v.tick()
+                assert idx.verified_claim_for(kp_a.pubkey_hex) is None
+            finally:
+                v.close()
+                store.close()
+
+    asyncio.run(_run_lifecycle())
+
+    # 2. Three claims on one bare domain: one fetch per tick, >= 60s apart, all checked eventually.
+    async def _run_rate_limit() -> None:
+        t = [float(_BASE_TS)]
+        store = open_catalog_store(":memory:", mode="live")
+        cfg = CatalogConfig(mode="live", relays=(), verify_publisher_domains=True)
+        idx = CatalogIndexer(store, cfg, clock=lambda: t[0])
+        _seed_publisher(idx, kp_a, "org/m1", created_at=_BASE_TS - 100)
+        _seed_publisher(idx, kp_b, "org/m2", created_at=_BASE_TS - 100)
+        _seed_publisher(idx, kp_r, "org/m3", created_at=_BASE_TS - 100)
+
+        store.apply_publisher_profile(
+            kp_a.pubkey_hex, "1" * 64, _BASE_TS, "alice@example.org", t[0]
+        )
+        store.apply_publisher_profile(
+            kp_b.pubkey_hex, "2" * 64, _BASE_TS, "bob@example.org", t[0] + 1
+        )
+        store.apply_publisher_profile(kp_r.pubkey_hex, "3" * 64, _BASE_TS, "example.org", t[0] + 2)
+
+        by_claim = {
+            "alice@example.org": kp_a.pubkey_hex,
+            "bob@example.org": kp_b.pubkey_hex,
+            "example.org": kp_r.pubkey_hex,
+        }
+        seen_ticks: list[tuple[float, str]] = []
+
+        def _fetch(claim: str) -> nip05.Nip05Result:
+            seen_ticks.append((t[0], claim))
+            return nip05.Nip05Result("found", by_claim[claim], "ok")
+
+        v = DomainVerifier(store, idx, cfg, clock=lambda: t[0], fetcher=_fetch)
+        try:
+            # At t0 + 10 all three are due, but only the oldest due (alice@example.org) runs.
+            t[0] += 10
+            assert await v.check_due_domains(now=t[0]) == 1
+            assert [c for _, c in seen_ticks] == ["alice@example.org"]
+
+            # 30s later (< 60s) -> rate-limited on bare domain example.org.
+            t[0] += 30
+            assert await v.check_due_domains(now=t[0]) == 0
+            assert len(seen_ticks) == 1
+
+            # 30s more (60s total since first fetch) -> second claim checked.
+            t[0] += 30
+            assert await v.check_due_domains(now=t[0]) == 1
+            assert [c for _, c in seen_ticks] == ["alice@example.org", "bob@example.org"]
+
+            # 60s more -> third claim checked.
+            t[0] += 60
+            assert await v.check_due_domains(now=t[0]) == 1
+            assert [c for _, c in seen_ticks] == [
+                "alice@example.org",
+                "bob@example.org",
+                "example.org",
+            ]
+            assert seen_ticks[1][0] - seen_ticks[0][0] >= 60.0
+            assert seen_ticks[2][0] - seen_ticks[1][0] >= 60.0
+
+            verified = await v.refresh_verified(now=t[0])
+            assert verified == {
+                kp_a.pubkey_hex: "alice@example.org",
+                kp_b.pubkey_hex: "bob@example.org",
+                kp_r.pubkey_hex: "example.org",
+            }
+        finally:
+            v.close()
+            store.close()
+
+    asyncio.run(_run_rate_limit())
+
+    # 3. Old helper refuses named claim while root check on a DIFFERENT bare domain succeeds in same tick.
+    async def _run_old_helper_mix() -> None:
+        t = [float(_BASE_TS)]
+        store = open_catalog_store(":memory:", mode="live")
+        cfg = CatalogConfig(mode="live", relays=(), verify_publisher_domains=True)
+        idx = CatalogIndexer(store, cfg, clock=lambda: t[0])
+        _seed_publisher(idx, kp_a, "org/named-mix", created_at=_BASE_TS - 100)
+        _seed_publisher(idx, kp_other, "org/root-mix", created_at=_BASE_TS - 100)
+
+        store.apply_publisher_profile(
+            kp_a.pubkey_hex, "4" * 64, _BASE_TS, "alice@one.example", t[0]
+        )
+        store.apply_publisher_profile(
+            kp_other.pubkey_hex, "5" * 64, _BASE_TS, "two.example", t[0] + 1
+        )
+
+        # Simulate an old egress helper that refuses anything containing '@'.
+        def _old_helper_fetcher(claim: str) -> nip05.Nip05Result:
+            if "@" in claim:
+                return nip05.Nip05Result("transient", None, "refused", error_class="refused")
+            if claim == "two.example":
+                return nip05.Nip05Result("found", kp_other.pubkey_hex, "ok")
+            return nip05.Nip05Result("absent", None, "absent")
+
+        with tempfile.TemporaryDirectory(prefix="sb-mix-") as td:
+            sock_path = Path(td) / "eg.sock"
+            async with egress.EgressServer(
+                source_ip=constants.DEFAULT_PROXY_HOST,
+                socket_path=sock_path,
+                fetcher=_old_helper_fetcher,
+                bind_check=lambda _ip: True,
+            ):
+                v = DomainVerifier(
+                    store, idx, cfg, clock=lambda: t[0], egress_socket=str(sock_path)
+                )
+                try:
+                    t[0] += 5
+                    await v.tick()
+                    assert idx.verified_claim_for(kp_a.pubkey_hex) is None
+                    assert idx.verified_domain_for(kp_other.pubkey_hex) == "two.example"
+                    assert v.health()["egress"] == "ok"
+                finally:
+                    v.close()
+        store.close()
+
+    asyncio.run(_run_old_helper_mix())
+
+    # 4. Replaying identical event fills empty stored claim with a named claim, and respects all guards.
+    with open_catalog_store(":memory:", mode="live") as store:
+        t0 = float(_BASE_TS)
+        ev_id = "f" * 64
+        # Initial old-version pass stored empty claim for event (ev_id, _BASE_TS).
+        assert store.apply_publisher_profile(kp_a.pubkey_hex, ev_id, _BASE_TS, "", t0) is True
+        assert store.due_publisher_domains(t0 + 100, 10) == []
+
+        # Replaying identical event with a root claim CANNOT fill empty claim.
+        assert (
+            store.apply_publisher_profile(kp_a.pubkey_hex, ev_id, _BASE_TS, "example.org", t0 + 10)
+            is False
+        )
+        assert store.due_publisher_domains(t0 + 100, 10) == []
+
+        # Replaying identical event with a named claim DOES fill empty claim and schedules immediately.
+        assert (
+            store.apply_publisher_profile(
+                kp_a.pubkey_hex, ev_id, _BASE_TS, "alice@example.org", t0 + 20
+            )
+            is True
+        )
+        assert store.due_publisher_domains(t0 + 20, 10) == ["alice@example.org"]
+
+        # Replaying identical event CANNOT overwrite a non-empty claim.
+        assert (
+            store.apply_publisher_profile(
+                kp_a.pubkey_hex, ev_id, _BASE_TS, "other@example.org", t0 + 30
+            )
+            is False
+        )
+        assert store.due_publisher_domains(t0 + 30, 10) == ["alice@example.org"]
+
+        # Newer profile removes the address -> stored claim is "" at _BASE_TS + 50.
+        ev_remove = "e" * 64
+        assert (
+            store.apply_publisher_profile(kp_a.pubkey_hex, ev_remove, _BASE_TS + 50, "", t0 + 40)
+            is True
+        )
+        assert store.due_publisher_domains(t0 + 100, 10) == []
+
+        # Replaying the older named event CANNOT undo the newer removal.
+        assert (
+            store.apply_publisher_profile(
+                kp_a.pubkey_hex, ev_id, _BASE_TS, "alice@example.org", t0 + 50
+            )
+            is False
+        )
+        assert store.due_publisher_domains(t0 + 100, 10) == []
+
+
+def test_many_due_named_claims_on_one_domain_do_not_starve_other_domains() -> None:
+    """Regression: >88 due named claims on one bare domain must not delay a second domain past tick 1."""
+    kp_other = demo_keypair("starve-other")
+    t0 = float(_BASE_TS)
+
+    async def _run() -> None:
+        store = open_catalog_store(":memory:", mode="live")
+        cfg = CatalogConfig(mode="live", relays=(), verify_publisher_domains=True)
+        idx = CatalogIndexer(store, cfg, clock=lambda: t0 + 200)
+        try:
+            for i in range(100):
+                pk_hex = f"{i + 1:064x}"
+                store.apply_publisher_profile(
+                    pk_hex, f"{i + 1:064x}", _BASE_TS, f"u{i:03d}@flood.example", t0 + i
+                )
+            store.apply_publisher_profile(
+                kp_other.pubkey_hex, "a" * 64, _BASE_TS, "second.example", t0 + 150
+            )
+
+            fetched: list[str] = []
+
+            def _fetch(claim: str) -> nip05.Nip05Result:
+                fetched.append(claim)
+                if claim == "second.example":
+                    return nip05.Nip05Result("found", kp_other.pubkey_hex, "ok")
+                return nip05.Nip05Result("absent", None, "absent")
+
+            v = DomainVerifier(store, idx, cfg, clock=lambda: t0 + 200, fetcher=_fetch)
+            try:
+                checked = await v.check_due_domains(now=t0 + 200)
+                assert checked == 2
+                assert set(fetched) == {"u000@flood.example", "second.example"}
+            finally:
+                v.close()
+        finally:
+            store.close()
+
+    asyncio.run(_run())

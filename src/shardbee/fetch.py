@@ -23,6 +23,7 @@ from shardbee.engine import Engine
 from shardbee.manifest import (
     is_ext_btv1_manifest,
     is_external,
+    manifest_asset_type,
     primary_torrent_entry,
     verify_torrent_against_manifest,
 )
@@ -113,8 +114,9 @@ def _build_verified_from_dir(
     enforce_plen: bool,
 ) -> bytes:
     """Validate manifest files in root_dir, rebuild hybrid torrent, and verify btmh/btih (G5/P1/P11)."""
+    asset_type = manifest_asset_type(body)
     for rel in rel_paths:
-        safety.validate_file_on_disk(root_dir, rel)
+        safety.validate_file_on_disk(root_dir, rel, asset_type=asset_type)
     eff_plen = piece_length(sum(int(mf["size"]) for mf in body["files"]))
     hashed = hash_sources_once(
         from_folder(root_dir, [p.split("/") for p in rel_paths]), eff_plen, compute_sums=True
@@ -189,7 +191,8 @@ def _rebuild_from_http(
                 and hf.get("commit") == rev
                 and len(safety.validate_rel_path(hf["repo"])) == 2
             ):
-                urls.append(f"{hf_base.rstrip('/')}/{hf['repo']}/resolve/{rev}/{enc}")
+                ds_prefix = "datasets/" if manifest_asset_type(body) == "dataset" else ""
+                urls.append(f"{hf_base.rstrip('/')}/{ds_prefix}{hf['repo']}/resolve/{rev}/{enc}")
             if not urls:
                 raise ValueError("no HTTP/webseed base URLs available for rebuild")
             dest, ok, last_err = stage_root / rel, False, None

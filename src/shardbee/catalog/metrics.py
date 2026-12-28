@@ -291,6 +291,12 @@ class DownloadMetrics:
     def ready(self) -> bool:
         return self._ready
 
+    def btih_totals(self) -> Mapping[str, int] | None:
+        """Return read-only btih -> completed downloads mapping, or None when unavailable."""
+        if not self._ready or not self._tracker_ids:
+            return None
+        return self._a_view
+
     def _rebuild_a_view(self) -> None:
         by_btih_tracker: dict[str, dict[str, int]] = {}
         for (tid, btih, _kind), (banked, last_seen) in self._a.items():

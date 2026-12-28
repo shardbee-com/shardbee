@@ -16,7 +16,7 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from shardbee import safety
 from shardbee.constants import APP_NAME
-from shardbee.manifest import is_external, primary_torrent_entry
+from shardbee.manifest import is_external, manifest_asset_type, primary_torrent_entry
 from shardbee.net import open_http_safe
 from shardbee.torrent.profile import profile_torrent_name
 
@@ -93,8 +93,8 @@ class WebSeedShim:
             resolver,
         )
         self._secret, self._restrict_registered = secret or "", restrict_registered
-        self._allowed_paths: set[tuple[str, str, str, str, str]] = set()
-        self._registered_names: dict[tuple[str, str, str], set[str]] = {}
+        self._allowed_paths: set[tuple[str, str, str, str, str, str]] = set()
+        self._registered_names: dict[tuple[str, str, str, str], set[str]] = {}
         self._lock, self._cache = threading.Lock(), {}
         self.cache_hits = self.cache_misses = self.expiry_refreshes = self.port = 0
         self._server: ThreadingHTTPServer | None = None
@@ -110,8 +110,9 @@ class WebSeedShim:
             else f"http://127.0.0.1:{self.port}/ws/"
         )
 
-    def seed_url(self, org: str, model: str, commit: str) -> str:
-        return f"{self.url_prefix}{org}/{model}/{commit}/"
+    def seed_url(self, org: str, model: str, commit: str, *, asset_type: str = "model") -> str:
+        prefix = "~datasets/" if asset_type == "dataset" else ""
+        return f"{self.url_prefix}{prefix}{org}/{model}/{commit}/"
 
     def seed_url_for_manifest(
         self,
@@ -136,6 +137,7 @@ class WebSeedShim:
             fmap = entry.get("file_map")
             if not isinstance(fmap, dict) or not fmap or any(k != v for k, v in fmap.items()):
                 return None
+        asset_type = manifest_asset_type(body)
         org, model, commit = segs[0], segs[1], hf["commit"]
         if torrent_name is not None:
             tname = torrent_name
@@ -144,18 +146,20 @@ class WebSeedShim:
         else:
             tname = model
         with self._lock:
-            self._registered_names.setdefault((org, model, commit), set()).add(tname)
+            self._registered_names.setdefault((asset_type, org, model, commit), set()).add(tname)
             if self._restrict_registered:
                 for mf in body.get("files") or []:
                     if isinstance(p := mf.get("path"), str):
-                        self._allowed_paths.add((org, model, commit, tname, p))
-        return self.seed_url(org, model, commit)
+                        self._allowed_paths.add((asset_type, org, model, commit, tname, p))
+        return self.seed_url(org, model, commit, asset_type=asset_type)
 
-    def _headers_for(self, url: str, range_hdr: str | None) -> dict[str, str]:
+    def _headers_for(
+        self, url: str, range_hdr: str | None, *, allow_token: bool = True
+    ) -> dict[str, str]:
         hdrs = {"Accept-Encoding": "identity", "Connection": "close"}
         if range_hdr:
             hdrs["Range"] = range_hdr
-        if self._hf_token and _origin_key(url) == self._hf_origin:
+        if allow_token and self._hf_token and _origin_key(url) == self._hf_origin:
             hdrs["Authorization"] = f"Bearer {self._hf_token}"
         return hdrs
 
@@ -257,6 +261,8 @@ class WebSeedShim:
         tname: str,
         rel_path: str,
         range_hdr: str | None,
+        *,
+        asset_type: str = "model",
     ) -> None:
         if (
             any(s in (".", "..") or not _SAFE_SEG.match(s) for s in (org, model, commit))
@@ -264,12 +270,17 @@ class WebSeedShim:
             or not _SAFE_TNAME_SEG.match(tname)
         ):
             return self._write_small(handler, 400, b"invalid path segment")
+        is_ds = asset_type == "dataset"
         try:
-            safety.classify_file_role(rel_path)
+            if is_ds:
+                safety.classify_dataset_file_role(rel_path)
+            else:
+                safety.classify_file_role(rel_path)
         except safety.SafetyError as exc:
             return self._write_small(handler, 403, str(exc).encode("utf-8"))
 
-        key, now = (org, model, commit, rel_path), time.time()
+        allow_token = not is_ds
+        key, now = (asset_type, org, model, commit, rel_path), time.time()
         with self._lock:
             cached = self._cache.get(key)
             if cached and cached.expires_at <= now:
@@ -281,7 +292,9 @@ class WebSeedShim:
                 with open_http_safe(
                     method,
                     cached.url,
-                    header_factory=lambda u: self._headers_for(u, range_hdr),
+                    header_factory=lambda u: self._headers_for(
+                        u, range_hdr, allow_token=allow_token
+                    ),
                     timeout=self.timeout,
                     max_redirects=0,
                     allow_loopback=self.allow_loopback,
@@ -300,13 +313,14 @@ class WebSeedShim:
         with self._lock:
             self.cache_misses += 1
         quoted_rel = "/".join(quote(s, safe="") for s in rel_path.split("/"))
-        origin = f"{self.hf_base}/{org}/{model}/resolve/{commit}/{quoted_rel}"
+        up_prefix = "datasets/" if is_ds else ""
+        origin = f"{self.hf_base}/{up_prefix}{org}/{model}/resolve/{commit}/{quoted_rel}"
         redirects: list[tuple[str, dict[str, str]]] = []
         try:
             with open_http_safe(
                 method,
                 origin,
-                header_factory=lambda u: self._headers_for(u, range_hdr),
+                header_factory=lambda u: self._headers_for(u, range_hdr, allow_token=allow_token),
                 timeout=self.timeout,
                 max_redirects=5,
                 allow_loopback=self.allow_loopback,
@@ -351,20 +365,39 @@ class WebSeedShim:
                     if not raw.startswith("/ws/"):
                         return shim._write_small(self, 404, b"not found")
                     rest = raw[4:]
-                parts = rest.split("/", 4)
+                if rest.startswith("~datasets/"):
+                    asset_type, rest_after = "dataset", rest[len("~datasets/") :]
+                else:
+                    asset_type, rest_after = "model", rest
+                parts = rest_after.split("/", 4)
                 if len(parts) < 5 or not parts[4]:
                     return shim._write_small(self, 400, b"bad /ws/ path")
                 org, model, commit, tname, rel_path = (unquote(p) for p in parts)
                 with shim._lock:
                     if shim._restrict_registered:
-                        allowed = (org, model, commit, tname, rel_path) in shim._allowed_paths
+                        allowed = (
+                            asset_type,
+                            org,
+                            model,
+                            commit,
+                            tname,
+                            rel_path,
+                        ) in shim._allowed_paths
                     else:
-                        reg_names = shim._registered_names.get((org, model, commit))
+                        reg_names = shim._registered_names.get((asset_type, org, model, commit))
                         allowed = reg_names is None or tname in reg_names
                 if not allowed:
                     return shim._write_small(self, 403, b"unregistered manifest path")
                 shim._proxy_file(
-                    self, method, org, model, commit, tname, rel_path, self.headers.get("Range")
+                    self,
+                    method,
+                    org,
+                    model,
+                    commit,
+                    tname,
+                    rel_path,
+                    self.headers.get("Range"),
+                    asset_type=asset_type,
                 )
 
             def do_GET(self) -> None:

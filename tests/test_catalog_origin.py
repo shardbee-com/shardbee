@@ -240,7 +240,7 @@ def test_verified_creator_cli_and_no_live_swarm_chip() -> None:
         )
         srv = CatalogServer(cfg, store=store)
         srv.indexer.ingest_events(events)
-        models = srv.indexer.list_models(limit=20)["items"]
+        models = srv.indexer.list_models(limit=20, include_small=True)["items"]
         mine = [m for m in models if m["pubkey"] == pk]
         assert mine and all(m["verified_creator"] == "Mistral AI" for m in mine)
     finally:

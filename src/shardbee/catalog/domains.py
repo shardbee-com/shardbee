@@ -22,7 +22,7 @@ from shardbee.constants import (
     DOMAIN_RETRY_FAST_FOR_S,
     DOMAIN_RETRY_S,
 )
-from shardbee.nip05 import Nip05Result, parse_root_claim
+from shardbee.nip05 import Nip05Result, parse_address, parse_badge_claim, split_badge_claim
 from shardbee.nostr.relay import RelayPool
 from shardbee.store import Store
 
@@ -41,10 +41,13 @@ RETRY_S = DOMAIN_RETRY_S
 RETRY_FAST_FOR_S = DOMAIN_RETRY_FAST_FOR_S
 
 _FUTURE_SKEW_S = 600
+_MAX_PROFILE_CONTENT_CHARS = 65_536
 _CLEAR_RATE_ON_EGRESS_CLASSES: frozenset[str] = frozenset({"unreachable", "busy", "bind_failed"})
 
 
 def _extract_profile_claim(content: str) -> str:
+    if not isinstance(content, str) or len(content) > _MAX_PROFILE_CONTENT_CHARS:
+        return ""
     try:
         doc = json.loads(content)
     except (ValueError, TypeError, RecursionError):
@@ -54,11 +57,21 @@ def _extract_profile_claim(content: str) -> str:
     raw_nip05 = doc.get("nip05")
     if not isinstance(raw_nip05, str):
         return ""
-    return parse_root_claim(raw_nip05) or ""
+    if parse_address(raw_nip05) is None:
+        return ""
+    return parse_badge_claim(raw_nip05, allow_disposable=True) or ""
+
+
+def _claim_bare_domain(claim: str) -> str:
+    try:
+        _, bare_dom = split_badge_claim(claim)
+        return bare_dom
+    except ValueError:
+        return claim.rsplit("@", 1)[-1]
 
 
 class DomainVerifier:
-    """Polls kind-0 profiles for known publishers and verifies `_@domain` claims via the egress helper."""
+    """Polls kind-0 profiles for known publishers and verifies NIP-05 claims via the egress helper."""
 
     def __init__(
         self,
@@ -151,7 +164,10 @@ class DomainVerifier:
     async def poll_profiles(self, *, now: float | None = None) -> int:
         """Poll kind-0 profiles for known non-official, non-ignored publishers in batches of 30."""
         ts_now = float(self._clock()) if now is None else float(now)
-        all_pubs: list[str] = await self._run_db(self.store.catalog_distinct_publishers)
+        all_pubs: list[str] = await self._run_db(
+            self.store.catalog_distinct_publishers,
+            exclude_offer_event_ids=self.indexer.dataset_offer_event_ids(),
+        )
         ignored = self.indexer.ignored_pubkeys()
         eligible = [pk for pk in all_pubs if not is_official_pubkey(pk) and pk not in ignored]
         await self._run_db(self.store.prune_publisher_domains, eligible)
@@ -228,23 +244,28 @@ class DomainVerifier:
         self._last_fetch_at = {d: ts for d, ts in self._last_fetch_at.items() if ts > cutoff}
 
     async def check_due_domains(self, *, now: float | None = None) -> int:
-        """Check up to MAX_CHECKS_PER_TICK due domains with bounded concurrency and timeout."""
+        """Check up to MAX_CHECKS_PER_TICK due claims with bounded concurrency and timeout."""
         ts_now = float(self._clock()) if now is None else float(now)
         self._prune_rate_map(ts_now)
 
         raw_due: list[str] = await self._run_db(
             self.store.due_publisher_domains, ts_now, MAX_CHECKS_PER_TICK + FETCH_CONCURRENCY + 64
         )
-        candidates: deque[str] = deque()
+        candidates: deque[tuple[str, str]] = deque()
+        seen_bare: set[str] = set()
         with self._lock:
             inflight_snap = set(self._inflight_domains)
-        for dom in raw_due:
-            if dom in inflight_snap:
+        for claim in raw_due:
+            if parse_badge_claim(claim) is None:
                 continue
-            last_ts = self._last_fetch_at.get(dom)
+            bare_dom = _claim_bare_domain(claim)
+            if bare_dom in seen_bare or bare_dom in inflight_snap:
+                continue
+            last_ts = self._last_fetch_at.get(bare_dom)
             if last_ts is not None and (ts_now - last_ts) < float(DOMAIN_MIN_INTERVAL_S):
                 continue
-            candidates.append(dom)
+            seen_bare.add(bare_dom)
+            candidates.append((claim, bare_dom))
             if len(candidates) >= MAX_CHECKS_PER_TICK:
                 break
 
@@ -255,19 +276,19 @@ class DomainVerifier:
         in_tick_tasks: set[asyncio.Task[None]] = set()
         loop = asyncio.get_running_loop()
 
-        def _worker(domain: str) -> Nip05Result:
+        def _worker(claim: str, bare_dom: str) -> Nip05Result:
             try:
-                return self._fetch_one(domain)
+                return self._fetch_one(claim)
             finally:
-                self._release_slot(domain)
+                self._release_slot(bare_dom)
 
-        async def _run_domain(domain: str, executor: ThreadPoolExecutor) -> None:
+        async def _run_domain(claim: str, bare_dom: str, executor: ThreadPoolExecutor) -> None:
             nonlocal checked
             done_fut: asyncio.Future[Nip05Result] = loop.create_future()
             try:
-                cf: Future[Nip05Result] = executor.submit(_worker, domain)
+                cf: Future[Nip05Result] = executor.submit(_worker, claim, bare_dom)
             except RuntimeError:
-                self._release_slot(domain)
+                self._release_slot(bare_dom)
                 return
 
             def _on_done(fut: Future[Nip05Result]) -> None:
@@ -318,12 +339,12 @@ class DomainVerifier:
                 self._record_egress_failure(egress_err_cls)
                 candidates.clear()
                 if egress_err_cls in _CLEAR_RATE_ON_EGRESS_CLASSES:
-                    self._last_fetch_at.pop(domain, None)
+                    self._last_fetch_at.pop(bare_dom, None)
                 return
 
             await self._run_db(
                 self.store.record_domain_result,
-                domain,
+                claim,
                 res.kind,
                 res.pubkey,
                 float(self._clock()),
@@ -333,13 +354,13 @@ class DomainVerifier:
         try:
             while candidates or in_tick_tasks:
                 while candidates:
-                    next_dom = candidates[0]
-                    executor = self._try_acquire_slot(next_dom)
+                    next_claim, next_bare = candidates[0]
+                    executor = self._try_acquire_slot(next_bare)
                     if executor is None:
                         break
                     candidates.popleft()
-                    self._last_fetch_at[next_dom] = float(self._clock())
-                    task = asyncio.create_task(_run_domain(next_dom, executor))
+                    self._last_fetch_at[next_bare] = float(self._clock())
+                    task = asyncio.create_task(_run_domain(next_claim, next_bare, executor))
                     in_tick_tasks.add(task)
                 if not in_tick_tasks:
                     # All remaining slots are held by timed-out background threads or closed.
@@ -397,4 +418,6 @@ class DomainVerifier:
                     _LOG.warning("publisher profile poll failed: %s", type(exc).__name__)
             if egress_ok:
                 await self.check_due_domains(now=float(self._clock()))
-        return await self.refresh_verified(now=float(self._clock()))
+        verified = await self.refresh_verified(now=float(self._clock()))
+        await self._run_db(self.indexer.refresh_catalog_guard, now=float(self._clock()))
+        return verified

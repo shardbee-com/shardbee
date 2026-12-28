@@ -1778,6 +1778,7 @@ def test_seedbox_m10_zero_peer_hf_webseed_exact_url_and_restart_url_renewal(
                     expected_second_url = sb2.shim.seed_url(org, model, commit)
                     assert second_ws_urls == [expected_second_url]
                     assert expected_second_url != expected_first_url
+                    await sb2.engine.wait_complete(built.btmh, timeout=15.0)
                     assert sb2.engine.status(built.btmh).is_finished
 
     try:
@@ -3013,6 +3014,8 @@ def test_seedbox_validates_basalt_npz_mapped_hybrid_and_ext_v1_gitattributes(
 ) -> None:
     """Bad .npz/.basalt -> broken for hybrid, mapped hybrid, and ext-v1; valid target v1 with .gitattributes admitted."""
     from shardbee.constants import PROFILE_PF_HYBRID
+    from shardbee.engine import manifest_file_priorities
+    from shardbee.torrent.profile import parse_torrent
 
     kp = KeyPair.generate()
     ssd_dir, hdd_dir = tmp_path / "ssd", tmp_path / "hdd"
@@ -3133,6 +3136,9 @@ def test_seedbox_validates_basalt_npz_mapped_hybrid_and_ext_v1_gitattributes(
         "README.md": b"# Target\n",
         "abliteration-edit.npz": good_npz,
         "model.basalt": good_basalt,
+        "model.st": b"\x36\x00\x00\x00\x00\x00\x00\x00"
+        + b'{"w":{"dtype":"U8","shape":[8],"data_offsets":[0,8]}} '
+        + b"\x01" * 8,
     }
     raw_v1_ok, btih_v1_ok = _make_seedbox_v1_torrent("v1-target-ok", v1_target_files)
     ev_v1_ok, _ = build_ext_v1_manifest(
@@ -3151,10 +3157,58 @@ def test_seedbox_validates_basalt_npz_mapped_hybrid_and_ext_v1_gitattributes(
             {"path": "README.md", "size": len(v1_target_files["README.md"]), "role": "doc"},
             {"path": "abliteration-edit.npz", "size": len(good_npz), "role": "config"},
             {"path": "model.basalt", "size": len(good_basalt), "role": "weights"},
+            {"path": "model.st", "size": len(v1_target_files["model.st"]), "role": "weights"},
         ],
         created_at=1_750_000_000,
     )
     _stage_hybrid_files(hdd_dir / f"btih-{btih_v1_ok}", "v1-target-ok", v1_target_files)
+
+    # 4. Hybrid mapped .st release (with unlisted unsafe sibling set to priority 0) admitted and completes!
+    st_ok = v1_target_files["model.st"]
+    st_tor = {"weights.dat": st_ok, "evil.pkl": b"unsafe"}
+    h_st = hash_sources_once(
+        [(p.split("/"), lambda b=st_tor[p]: io.BytesIO(b)) for p in sorted(st_tor)],
+        piece_length(sum(len(v) for v in st_tor.values())),
+        compute_sums=True,
+    )
+    raw_st, _, btih_st, btmh_st = finalize_hybrid_torrent("mapped-st", h_st, [])
+    body_st = {
+        "schema": MANIFEST_SCHEMA,
+        "repo": "org/mapped-st",
+        "revision": "b" * 40,
+        "files": [
+            {
+                "path": "weights/model.st",
+                "size": len(st_ok),
+                "sha256": h_st.file_hashes["weights.dat"],
+                "role": "weights",
+                "pieces_root": h_st.file_roots["weights.dat"].hex(),
+            }
+        ],
+        "torrents": [
+            {
+                "btih": btih_st,
+                "btmh": btmh_st,
+                "profile": PROFILE_PF_HYBRID,
+                "role": "pf",
+                "file_map": {"weights/model.st": "weights.dat"},
+            }
+        ],
+        "torrent_file": make_torrent_file_entry(raw_st),
+        "web_seeds": [],
+        "trackers": [],
+        "license": "MIT",
+        "hf_origin": {"repo": "org/mapped-st", "commit": "b" * 40, "upstream_digest_alg": "sha256"},
+        "ext": {},
+    }
+    t_st = parse_torrent(raw_st)
+    assert {
+        f.path: p
+        for f, p in zip(t_st.files, manifest_file_priorities(t_st, body_st), strict=True)
+        if not f.is_pad
+    } == {"evil.pkl": 0, "weights.dat": 4}
+    ev_st_ok = build_manifest_event(kp, body_st, created_at=1_750_000_000)
+    _stage_hybrid_files(hdd_dir / f"btmh-{btmh_st}", "mapped-st", st_tor)
 
     # Pre-seed v1 metadata files into ssd_dir/metadata/ so reconcile admits them without BEP-9 peers
     meta_dir = ssd_dir / "metadata"
@@ -3191,9 +3245,10 @@ def test_seedbox_validates_basalt_npz_mapped_hybrid_and_ext_v1_gitattributes(
                     ev_v1_bad_npz,
                     ev_v1_bad_basalt,
                     ev_v1_ok,
+                    ev_st_ok,
                 ]
             )
-            assert ingested == 6
+            assert ingested == 7
             await sb.reconcile_once()
 
             all_keys = [
@@ -3203,6 +3258,7 @@ def test_seedbox_validates_basalt_npz_mapped_hybrid_and_ext_v1_gitattributes(
                 btih_v1_bad_npz,
                 btih_v1_bad_basalt,
                 btih_v1_ok,
+                btmh_st,
             ]
             for k in all_keys:
                 assert sb.store.get_swarm(k) is not None, f"expected {k} to be admitted"
@@ -3224,11 +3280,12 @@ def test_seedbox_validates_basalt_npz_mapped_hybrid_and_ext_v1_gitattributes(
                 assert row is not None and row["state"] == "broken", (bad_k, row)
                 assert row["completed_at"] is None
 
-            # Valid target-shaped v1 torrent with .gitattributes stays admitted and completes!
-            assert sb.engine.has_torrent(btih_v1_ok)
-            ok_row = sb.store.get_swarm(btih_v1_ok)
-            assert ok_row is not None and ok_row["state"] != "broken"
-            assert ok_row["completed_at"] is not None
+            # Valid target-shaped v1 (.basalt + .st) and mapped hybrid .st stay admitted and complete!
+            for ok_k in (btih_v1_ok, btmh_st):
+                assert sb.engine.has_torrent(ok_k)
+                ok_row = sb.store.get_swarm(ok_k)
+                assert ok_row is not None and ok_row["state"] != "broken"
+                assert ok_row["completed_at"] is not None
 
     asyncio.run(_run())
 
@@ -3416,5 +3473,527 @@ def test_seedbox_enrollment_eviction_protection_race_and_revocation(tmp_path: Pa
             assert not sb.engine.has_torrent(btmh1)
             row1_rev = sb.store.get_swarm(btmh1)
             assert row1_rev is not None and row1_rev["state"] == "paused_revoked"
+
+    asyncio.run(_run())
+
+
+def _seed_store_row(
+    st: object,
+    *,
+    key: str,
+    btih: str,
+    btmh: str,
+    pubkey: str,
+    repo: str,
+    body: dict[str, object],
+    save_path: Path,
+    wanted: int,
+    state: str = "active",
+    admitted_at: float = 1_750_000_000.0,
+) -> None:
+    st.upsert_swarm(  # type: ignore[attr-defined]
+        swarm_key=key,
+        release_kind="hybrid",
+        btih=btih,
+        btmh=btmh,
+        pubkey=pubkey,
+        repo=repo,
+        revision=str(body["revision"]),
+        save_path=str(save_path),
+        total_wanted=wanted,
+        pinned=False,
+        official=False,
+        seeders=None,
+        state=state,
+        admitted_at=admitted_at,
+        updated_at=admitted_at,
+        trackers=[],
+        body=body,
+    )
+
+
+@pytest.mark.timeout(45)
+def test_oversized_resume_is_removed_unread_and_rechecked_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+    import os
+    import libtorrent as lt
+    from shardbee.engine import _ih_key
+    from shardbee.seedbox import SeedboxStore
+
+    kp = KeyPair.generate()
+    ssd, hdd = tmp_path / "ssd", tmp_path / "hdd"
+    hdd.mkdir()
+    payload = {"w.safetensors": bytes((i * 19) % 256 for i in range(65_536))}
+    _, body, raw, rev, btih, btmh = _make_hybrid_release(kp, "org/huge-res", payload, trackers=[])
+    (ssd / "metadata").mkdir(parents=True)
+    (ssd / "resume").mkdir(parents=True)
+    (ssd / "metadata" / f"{btmh}.torrent").write_bytes(raw)
+    _stage_hybrid_files(hdd / f"btmh-{btmh}", rev, payload)
+    res_path = ssd / "resume" / f"{btmh}.fastresume"
+    res_path.write_bytes(b"")
+    os.truncate(res_path, 536_870_912)
+    with SeedboxStore(ssd / "seedbox.sqlite3") as st:
+        _seed_store_row(
+            st,
+            key=btmh,
+            btih=btih,
+            btmh=btmh,
+            pubkey=kp.pubkey_hex,
+            repo="org/huge-res",
+            body=body,
+            save_path=hdd / f"btmh-{btmh}",
+            wanted=65_536,
+        )
+
+    cfg = SeedboxConfig(
+        data_dir=hdd,
+        state_dir=ssd,
+        max_disk_bytes=parse_byte_size("10MB"),
+        min_free_bytes=0,
+        relays=(),
+        publishers=(kp.pubkey_hex,),
+        bt_listen="127.0.0.1:0",
+        enable_dht=False,
+        allow_loopback=True,
+        include_primary_tracker=False,
+    )
+
+    async def _run() -> None:
+        orig_read_bytes, orig_open = Path.read_bytes, Path.open
+
+        def _guard_read(self: Path) -> bytes:
+            if self == res_path:
+                pytest.fail("oversized resume must never be read")
+            return orig_read_bytes(self)
+
+        def _guard_open(self: Path, *a: object, **kw: object):
+            if self == res_path:
+                pytest.fail("oversized resume must never be opened")
+            return orig_open(self, *a, **kw)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(Path, "read_bytes", _guard_read)
+        monkeypatch.setattr(Path, "open", _guard_open)
+        caplog.set_level(logging.WARNING, logger="shardbee.seedbox")
+
+        async with Seedbox(
+            cfg,
+            disk_free_fn=lambda _p: 100 * 1024 * 1024,
+            local_ips_fn=lambda: frozenset({"127.0.0.1"}),
+        ) as sb:
+            assert sb.engine is not None and not res_path.exists()
+            over_logs = [
+                r.getMessage()
+                for r in caplog.records
+                if "over libtorrent's limit" in r.getMessage()
+            ]
+            assert (
+                len(over_logs) == 1
+                and "removed, rechecking once; new saves are compact" in over_logs[0]
+            )
+            await sb.engine.wait_complete(btmh, timeout=15.0)
+            assert sb.engine.status(btmh).is_seeding
+            monkeypatch.undo()
+            assert await sb.save_all_resume_data() == 1
+            assert res_path.is_file() and res_path.stat().st_size < 65_536
+
+        states: list[int] = []
+        orig_start = LibtorrentEngine.start
+
+        def _spy_start(self: LibtorrentEngine) -> None:
+            orig_start(self)
+            orig_dispatch = self._dispatch
+
+            def _spy_dispatch(alert: object) -> None:
+                if isinstance(alert, lt.state_changed_alert) and alert.handle.is_valid():
+                    if _ih_key(alert.handle.info_hashes()) == btmh:
+                        states.extend((int(alert.prev_state), int(alert.state)))
+                orig_dispatch(alert)
+
+            self._dispatch = _spy_dispatch  # type: ignore[method-assign]
+
+        monkeypatch.setattr(LibtorrentEngine, "start", _spy_start)
+        async with Seedbox(
+            cfg,
+            disk_free_fn=lambda _p: 100 * 1024 * 1024,
+            local_ips_fn=lambda: frozenset({"127.0.0.1"}),
+        ) as sb2:
+            assert sb2.engine is not None
+            await sb2.engine.wait_complete(btmh, timeout=15.0)
+            assert sb2.engine.status(btmh).is_seeding
+        assert states and int(lt.torrent_status.states.checking_files) not in states
+
+    asyncio.run(_run())
+
+
+@pytest.mark.timeout(90)
+@pytest.mark.parametrize("site", ["startup", "paused"])
+@pytest.mark.parametrize("mode", ["garbage", "empty", "read_error", "failed_quarantine"])
+def test_bad_resume_recovers_at_both_sites(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    site: str,
+    mode: str,
+) -> None:
+    import logging
+    import os
+    from shardbee.curator import build_curator_trust_event
+    from shardbee.seedbox import SeedboxStore
+
+    kp_cur, kp_pub = KeyPair.generate(), KeyPair.generate()
+    ssd, hdd = tmp_path / "ssd", tmp_path / "hdd"
+    hdd.mkdir()
+    _, body_a, raw_a, rev_a, btih_a, btmh_a = _make_hybrid_release(
+        kp_pub, "org/bad-a", {"a.safetensors": b"A" * 32_768}, trackers=[]
+    )
+    _, body_b, raw_b, rev_b, btih_b, btmh_b = _make_hybrid_release(
+        kp_pub, "org/good-b", {"b.safetensors": b"B" * 32_768}, trackers=[]
+    )
+    (ssd / "metadata").mkdir(parents=True)
+    (ssd / "resume").mkdir(parents=True)
+    (ssd / "metadata" / f"{btmh_a}.torrent").write_bytes(raw_a)
+    (ssd / "metadata" / f"{btmh_b}.torrent").write_bytes(raw_b)
+    _stage_hybrid_files(hdd / f"btmh-{btmh_a}", rev_a, {"a.safetensors": b"A" * 32_768})
+    _stage_hybrid_files(hdd / f"btmh-{btmh_b}", rev_b, {"b.safetensors": b"B" * 32_768})
+
+    bad_res = ssd / "resume" / f"{btmh_a}.fastresume"
+    bad_copy = ssd / "resume" / f"{btmh_a}.fastresume.bad"
+    bad_res.write_bytes(b"" if mode == "empty" else b"corrupt-resume-data!!!")
+
+    init_state = "active" if site == "startup" else "paused_revoked"
+    with SeedboxStore(ssd / "seedbox.sqlite3") as st:
+        _seed_store_row(
+            st,
+            key=btmh_a,
+            btih=btih_a,
+            btmh=btmh_a,
+            pubkey=kp_pub.pubkey_hex,
+            repo="org/bad-a",
+            body=body_a,
+            save_path=hdd / f"btmh-{btmh_a}",
+            wanted=32_768,
+            state=init_state,
+            admitted_at=1_750_000_000.0,
+        )
+        _seed_store_row(
+            st,
+            key=btmh_b,
+            btih=btih_b,
+            btmh=btmh_b,
+            pubkey=kp_pub.pubkey_hex,
+            repo="org/good-b",
+            body=body_b,
+            save_path=hdd / f"btmh-{btmh_b}",
+            wanted=32_768,
+            state=init_state,
+            admitted_at=1_750_000_010.0,
+        )
+
+    orig_read_bytes, orig_replace = Path.read_bytes, os.replace
+    if mode == "read_error":
+
+        def _fail_read(self: Path) -> bytes:
+            if self == bad_res:
+                raise PermissionError("denied")
+            return orig_read_bytes(self)
+
+        monkeypatch.setattr(Path, "read_bytes", _fail_read)
+    elif mode == "failed_quarantine":
+
+        def _fail_replace(src: object, dst: object) -> None:
+            if Path(str(src)) == bad_res:
+                raise OSError("read-only")
+            orig_replace(src, dst)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(os, "replace", _fail_replace)
+
+    caplog.set_level(logging.WARNING, logger="shardbee.seedbox")
+
+    async def _run() -> None:
+        cfg = SeedboxConfig(
+            data_dir=hdd,
+            state_dir=ssd,
+            max_disk_bytes=parse_byte_size("10MB"),
+            min_free_bytes=0,
+            relays=(),
+            publishers=(kp_pub.pubkey_hex,) if site == "startup" else (),
+            curators=() if site == "startup" else (kp_cur.pubkey_hex,),
+            enable_hf_webseed=False,
+            bt_listen="127.0.0.1:0",
+            enable_dht=False,
+            allow_loopback=True,
+            include_primary_tracker=False,
+        )
+        async with Seedbox(
+            cfg,
+            disk_free_fn=lambda _p: 100 * 1024 * 1024,
+            local_ips_fn=lambda: frozenset({"127.0.0.1"}),
+        ) as sb:
+            assert sb.engine is not None and sb.store is not None
+            if site == "paused":
+                ev_t, _ = build_curator_trust_event(
+                    kp_cur, seedbox_publishers=[kp_pub.pubkey_hex], created_at=1_750_000_020
+                )
+                assert sb.ingest_curator_events([ev_t]) == 1
+                res = await sb.reconcile_once()
+                assert res["readmitted"] == 2
+            assert sb.engine.has_torrent(btmh_a) and sb.engine.has_torrent(btmh_b)
+            await sb.engine.wait_complete(btmh_a, timeout=15.0)
+            await sb.engine.wait_complete(btmh_b, timeout=15.0)
+
+        msgs = [r.getMessage() for r in caplog.records if btmh_a in r.getMessage()]
+        assert len(msgs) == 1
+        if mode == "failed_quarantine":
+            assert "could not keep a copy (OSError), rechecking from metadata" in msgs[0]
+            assert not bad_copy.exists()
+        else:
+            assert "kept as .bad, rechecking from metadata" in msgs[0]
+            assert bad_copy.is_file()
+            if mode == "empty":
+                assert "(0 bytes, empty file)" in msgs[0]
+            elif mode == "read_error":
+                assert "PermissionError)" in msgs[0]
+
+    asyncio.run(_run())
+
+
+@pytest.mark.timeout(30)
+def test_eviction_removes_bad_resume(tmp_path: Path) -> None:
+    kp = KeyPair.generate()
+    ssd, hdd = tmp_path / "ssd", tmp_path / "hdd"
+    hdd.mkdir()
+    ev_a, _, _, rev_a, _, btmh_a = _make_hybrid_release(
+        kp, "org/evict-a", {"a.safetensors": b"A" * 40_000}, trackers=[]
+    )
+    ev_b, _, _, rev_b, _, btmh_b = _make_hybrid_release(
+        kp, "org/evict-b", {"b.safetensors": b"B" * 40_000}, trackers=[]
+    )
+    _stage_hybrid_files(hdd / f"btmh-{btmh_a}", rev_a, {"a.safetensors": b"A" * 40_000})
+    _stage_hybrid_files(hdd / f"btmh-{btmh_b}", rev_b, {"b.safetensors": b"B" * 40_000})
+    now = [1_750_000_000.0]
+
+    async def _run() -> None:
+        cfg = SeedboxConfig(
+            data_dir=hdd,
+            state_dir=ssd,
+            max_disk_bytes=50_000,
+            min_free_bytes=0,
+            relays=(),
+            publishers=(kp.pubkey_hex,),
+            pins=(btmh_b,),
+            enable_hf_webseed=False,
+            bt_listen="127.0.0.1:0",
+            enable_dht=False,
+            allow_loopback=True,
+            include_primary_tracker=False,
+            evict_hysteresis_s=60.0,
+        )
+        async with Seedbox(
+            cfg,
+            clock=lambda: now[0],
+            disk_free_fn=lambda _p: 100 * 1024 * 1024,
+            local_ips_fn=lambda: frozenset({"127.0.0.1"}),
+        ) as sb:
+            assert sb.ingest_manifest_events([ev_a]) == 1
+            assert (await sb.reconcile_once())["admitted"] == 1
+            res_ok = ssd / "resume" / f"{btmh_a}.fastresume"
+            res_bad = ssd / "resume" / f"{btmh_a}.fastresume.bad"
+            res_ok.write_bytes(b"ok")
+            res_bad.write_bytes(b"bad")
+            now[0] += 120.0
+            assert sb.ingest_manifest_events([ev_b]) == 1
+            r2 = await sb.reconcile_once()
+            assert r2["evicted"] == 1 and r2["admitted"] == 1
+            assert not res_ok.exists() and not res_bad.exists()
+
+    asyncio.run(_run())
+
+
+@pytest.mark.timeout(30)
+def test_failed_resume_save_logs_and_keeps_old_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+
+    kp = KeyPair.generate()
+    ssd, hdd = tmp_path / "ssd", tmp_path / "hdd"
+    hdd.mkdir()
+    ev_a, _, _, rev_a, _, btmh_a = _make_hybrid_release(
+        kp, "org/save-a", {"a.safetensors": b"A" * 32_768}, trackers=[]
+    )
+    ev_b, _, _, rev_b, _, btmh_b = _make_hybrid_release(
+        kp, "org/save-b", {"b.safetensors": b"B" * 32_768}, trackers=[]
+    )
+    _stage_hybrid_files(hdd / f"btmh-{btmh_a}", rev_a, {"a.safetensors": b"A" * 32_768})
+    _stage_hybrid_files(hdd / f"btmh-{btmh_b}", rev_b, {"b.safetensors": b"B" * 32_768})
+
+    async def _run() -> None:
+        cfg = SeedboxConfig(
+            data_dir=hdd,
+            state_dir=ssd,
+            max_disk_bytes=parse_byte_size("10MB"),
+            min_free_bytes=0,
+            relays=(),
+            publishers=(kp.pubkey_hex,),
+            enable_hf_webseed=False,
+            bt_listen="127.0.0.1:0",
+            enable_dht=False,
+            allow_loopback=True,
+            include_primary_tracker=False,
+        )
+        caplog.set_level(logging.WARNING, logger="shardbee.seedbox")
+        async with Seedbox(
+            cfg,
+            disk_free_fn=lambda _p: 100 * 1024 * 1024,
+            local_ips_fn=lambda: frozenset({"127.0.0.1"}),
+        ) as sb:
+            assert sb.engine is not None
+            assert sb.ingest_manifest_events([ev_a, ev_b]) == 2
+            assert (await sb.reconcile_once())["admitted"] == 2
+            await sb.engine.wait_complete(btmh_a, timeout=15.0)
+            await sb.engine.wait_complete(btmh_b, timeout=15.0)
+            res_a = ssd / "resume" / f"{btmh_a}.fastresume"
+            res_b = ssd / "resume" / f"{btmh_b}.fastresume"
+            res_a.write_bytes(b"previous-resume-a")
+            orig_save = sb.engine.save_resume_data
+
+            async def _flaky_save(key: str, *, timeout: float = 10.0) -> bytes:
+                if key == btmh_a:
+                    raise OSError("disk full")
+                return await orig_save(key, timeout=timeout)
+
+            monkeypatch.setattr(sb.engine, "save_resume_data", _flaky_save)
+            assert await sb.save_all_resume_data() == 1
+            assert res_a.read_bytes() == b"previous-resume-a"
+            assert res_b.is_file() and len(res_b.read_bytes()) > 0
+            assert any(
+                f"could not save fastresume for {btmh_a} (OSError); keeping the previous file"
+                in r.getMessage()
+                for r in caplog.records
+            )
+
+    asyncio.run(_run())
+
+
+@pytest.mark.timeout(30)
+def test_save_all_resume_data_skips_checking_states(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dataclasses import replace
+
+    kp = KeyPair.generate()
+    ssd, hdd = tmp_path / "ssd", tmp_path / "hdd"
+    hdd.mkdir()
+    ev_a, _, _, rev_a, _, btmh_a = _make_hybrid_release(
+        kp, "org/chk-a", {"a.safetensors": b"A" * 32_768}, trackers=[]
+    )
+    _stage_hybrid_files(hdd / f"btmh-{btmh_a}", rev_a, {"a.safetensors": b"A" * 32_768})
+    cfg = SeedboxConfig(
+        data_dir=hdd,
+        state_dir=ssd,
+        max_disk_bytes=parse_byte_size("10MB"),
+        min_free_bytes=0,
+        relays=(),
+        publishers=(kp.pubkey_hex,),
+        enable_hf_webseed=False,
+        bt_listen="127.0.0.1:0",
+        enable_dht=False,
+        allow_loopback=True,
+        include_primary_tracker=False,
+    )
+
+    async def _run() -> None:
+        async with Seedbox(
+            cfg,
+            disk_free_fn=lambda _p: 100 * 1024 * 1024,
+            local_ips_fn=lambda: frozenset({"127.0.0.1"}),
+        ) as sb:
+            assert sb.engine is not None and sb.ingest_manifest_events([ev_a]) == 1
+            assert (await sb.reconcile_once())["admitted"] == 1
+            await sb.engine.wait_complete(btmh_a, timeout=15.0)
+            res = ssd / "resume" / f"{btmh_a}.fastresume"
+            orig_st, override = sb.engine.status, [None]
+            monkeypatch.setattr(
+                sb.engine,
+                "status",
+                lambda k: (
+                    replace(orig_st(k), state=override[0], is_finished=False)
+                    if override[0]
+                    else orig_st(k)
+                ),
+            )
+            for chk_state in ("checking_files", "queued_for_checking", "checking_resume_data"):
+                override[0] = chk_state
+                res.write_bytes(b"existing-resume")
+                assert (
+                    await sb.save_all_resume_data() == 0 and res.read_bytes() == b"existing-resume"
+                )
+                res.unlink()
+                assert await sb.save_all_resume_data() == 0 and not res.exists()
+            override[0] = None
+            assert await sb.save_all_resume_data() == 1 and res.is_file() and res.stat().st_size > 0
+
+    asyncio.run(_run())
+
+
+@pytest.mark.timeout(20)
+def test_startup_restore_safety_error_does_not_quarantine_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from shardbee.seedbox import SeedboxStore
+
+    kp = KeyPair.generate()
+    ssd, hdd = tmp_path / "ssd", tmp_path / "hdd"
+    hdd.mkdir()
+    _, body, raw, _, btih, btmh = _make_hybrid_release(
+        kp, "org/safe-err", {"a.safetensors": b"A" * 32_768}, trackers=[]
+    )
+    (ssd / "metadata").mkdir(parents=True)
+    (ssd / "resume").mkdir(parents=True)
+    (ssd / "metadata" / f"{btmh}.torrent").write_bytes(raw)
+    res_path = ssd / "resume" / f"{btmh}.fastresume"
+    res_path.write_bytes(b"healthy-resume")
+    with SeedboxStore(ssd / "seedbox.sqlite3") as st:
+        _seed_store_row(
+            st,
+            key=btmh,
+            btih=btih,
+            btmh=btmh,
+            pubkey=kp.pubkey_hex,
+            repo="org/safe-err",
+            body=body,
+            save_path=hdd / f"btmh-{btmh}",
+            wanted=32_768,
+        )
+    monkeypatch.setattr(
+        Seedbox,
+        "_add_swarm_to_engine",
+        lambda *_a, **_kw: (_ for _ in ()).throw(safety.SafetyError("policy")),
+    )
+    cfg = SeedboxConfig(
+        data_dir=hdd,
+        state_dir=ssd,
+        max_disk_bytes=parse_byte_size("10MB"),
+        min_free_bytes=0,
+        relays=(),
+        publishers=(kp.pubkey_hex,),
+        enable_hf_webseed=False,
+        bt_listen="127.0.0.1:0",
+        enable_dht=False,
+        allow_loopback=True,
+        include_primary_tracker=False,
+    )
+
+    async def _run() -> None:
+        async with Seedbox(
+            cfg,
+            disk_free_fn=lambda _p: 100 * 1024 * 1024,
+            local_ips_fn=lambda: frozenset({"127.0.0.1"}),
+        ) as sb:
+            assert sb.store is not None and sb.store.get_swarm(btmh)["state"] == "broken"
+            assert res_path.read_bytes() == b"healthy-resume"
+            assert not (ssd / "resume" / f"{btmh}.fastresume.bad").exists()
 
     asyncio.run(_run())

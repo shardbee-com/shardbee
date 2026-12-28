@@ -2810,3 +2810,43 @@ def test_r2_per_sponsor_evict_filter_offer_cache_clear_and_detail_epoch_edge(
         assert det_after is not None and det_after["slots_remaining"] == 1
     finally:
         store.close()
+
+
+def test_steady_state_full_head_page_overlap_keeps_health_ok() -> None:
+    """Full head page overlapping prev_head stays healthy; unhandled cutoff still degrades."""
+    kp, now = demo_keypair("steady-head-page"), DEMO_BASE_TS + 19_000
+    evs = [
+        _make_manifest(kp, f"sh-m-{i}", seed=f"sh-{i}", created_at=now + i, inline=False)[0]
+        for i in range(6)
+    ]
+
+    async def _run() -> None:
+        async with FakeRelay() as r1, FakeRelay() as r2:
+            for ev in evs[:5]:
+                r1.inject_event(ev)
+            for ev in (*evs[:4], evs[5]):
+                r2.inject_event(ev)
+            store = open_catalog_store(":memory:", mode="live")
+            try:
+                cfg = CatalogConfig(
+                    mode="live",
+                    relays=(r1.url, r2.url),
+                    allow_loopback=True,
+                    max_events_per_query=4,
+                )
+                idx = CatalogIndexer(store, cfg, clock=lambda: float(now + 100))
+                await idx.sync_once()
+                assert idx.has_backfill_pending() and idx.get_health()["status"] == "degraded"
+                await idx.sync_once()
+                assert not idx.has_backfill_pending() and store.count_manifests() == 6
+                res = await idx.sync_once()
+                assert not res.truncated and not idx.last_sync_truncated
+                assert idx.get_health()["status"] == "ok"
+                idx.config = replace(cfg, max_msg_size=64)
+                res_bad = await idx.sync_once()
+                assert res_bad.truncated and idx.last_sync_truncated
+                assert idx.get_health()["status"] == "degraded"
+            finally:
+                store.close()
+
+    asyncio.run(_run())

@@ -1250,22 +1250,32 @@ def test_proxy_basalt_and_npz_200_206_multipiece_invalid_suffix_and_empty(
     good_npz = _make_proxy_npz(bad_pickle=False, n_floats=8192)  # > 32 KiB -> multi-piece at 16 KiB
     assert len(good_npz) > 32_768
     bad_npz = _make_proxy_npz(bad_pickle=True)
+    good_st = _make_safetensors(b"ST_PAYLOAD_BYTES" * 16, extra_meta={"pad": "x" * 70_000})
+    assert len(good_st) > 70_000
 
-    # 1. Valid .basalt (header spans 4 pieces at plen=16384) and valid multi-piece .npz serve 200 and 206.
+    # 1. Valid .basalt (header spans 4 pieces at plen=16384), multi-piece .st (>64 KiB header), and .npz serve 200/206.
     src_ok = tmp_path / "ok_basalt"
     src_ok.mkdir()
     (src_ok / "model.basalt").write_bytes(basalt_bytes)
+    (src_ok / "model.st").write_bytes(good_st)
     (src_ok / "edit.npz").write_bytes(good_npz)
 
     read_log: list[tuple[str, int, int]] = []
     basalt_hdr_lens: list[int] = []
+    full_val_paths: list[str] = []
     orig_val_basalt = safety.validate_basalt_header
+    orig_val_bytes = safety.validate_file_bytes
 
     def _spy_val_basalt(data: bytes | bytearray, file_size: int, rel_path: str) -> dict[str, int]:
         basalt_hdr_lens.append(len(data))
         return orig_val_basalt(data, file_size, rel_path)
 
+    def _spy_val_bytes(rel_path: str, data: bytes) -> str:
+        full_val_paths.append(rel_path)
+        return orig_val_bytes(rel_path, data)
+
     monkeypatch.setattr(safety, "validate_basalt_header", _spy_val_basalt)
+    monkeypatch.setattr(safety, "validate_file_bytes", _spy_val_bytes)
     with FakeHF() as fake_hf, _ProxyHarness(tmp_path / "h_ok", hf_upstream=fake_hf.base_url) as h:
         body_ok, _ = h.seed_native(kp, "basalt-ok", src_ok, plen=16384)
         rev_ok = body_ok["revision"]
@@ -1317,11 +1327,28 @@ def test_proxy_basalt_and_npz_200_206_multipiece_invalid_suffix_and_empty(
         assert st_bp == 206 and data_bp == basalt_bytes[:16]
         assert basalt_hdr_lens and all(n <= safety.BASALT_HEADER_BYTES for n in basalt_hdr_lens)
 
-        # 2. Synthetic manifest containing invalid .npz + empty .basalt + empty .npz (tests proxy defense-in-depth).
+        # Full 200 and Range 206 for multi-piece >64 KiB .st (no whole-text buffering, no double piece reads).
+        read_log.clear()
+        full_val_paths.clear()
+        st_s200, _, data_s200 = _http(f"{h.base_url}/{kp.npub}/basalt-ok/resolve/{rev_ok}/model.st")
+        assert st_s200 == 200 and data_s200 == good_st
+        assert "model.st" not in full_val_paths
+        assert len(read_log) == (len(good_st) + 16384 - 1) // 16384
+        st_s26, _, data_s26 = _http(
+            f"{h.base_url}/{kp.npub}/basalt-ok/resolve/{rev_ok}/model.st",
+            headers={"Range": "bytes=-16"},
+        )
+        assert st_s26 == 206 and data_s26 == good_st[-16:]
+
+        # 2. Synthetic manifest containing invalid .npz/.st + empty .basalt/.npz/.safetensors/.st/.gguf.
         bad_files = {
             "bad.npz": bad_npz,
+            "bad.st": b"NOT_ST_HEADER" + b"\x00" * 32,
             "empty.basalt": b"",
+            "empty.gguf": b"",
             "empty.npz": b"",
+            "empty.safetensors": b"",
+            "empty.st": b"",
         }
         rel_paths = sorted(bad_files)
         hashed = hash_sources_once(
@@ -1392,10 +1419,38 @@ def test_proxy_basalt_and_npz_200_206_multipiece_invalid_suffix_and_empty(
         assert "verification failed:" in err_json["error"]
         assert b"evil" not in raw_bad_resp and b"PK\x03\x04" not in raw_bad_resp
 
-        # Empty .basalt and empty .npz both return 502 JSON error (never 200).
-        for empty_name in ("empty.basalt", "empty.npz"):
-            st_e, _, raw_e = _http(
-                f"{h.base_url}/{kp.npub}/basalt-bad/resolve/{rev_bad}/{empty_name}"
+        # Invalid .st fails 502 on full GET and Range with zero payload leaked.
+        for hdrs in (None, {"Range": "bytes=-16"}):
+            st_bs, _, raw_bs = _http(
+                f"{h.base_url}/{kp.npub}/basalt-bad/resolve/{rev_bad}/bad.st", headers=hdrs
             )
-            assert st_e == 502, empty_name
-            assert "verification failed:" in json.loads(raw_e.decode("utf-8"))["error"]
+            assert st_bs == 502 and b"NOT_ST_HEADER" not in raw_bs
+            assert "verification failed:" in json.loads(raw_bs.decode("utf-8"))["error"]
+
+        # Empty .basalt, .npz, .safetensors, and .st return 502 on GET, Range, and ensure_header_valid; .gguf unchanged.
+        for empty_name in ("empty.basalt", "empty.npz", "empty.safetensors", "empty.st"):
+            for hdrs in (None, {"Range": "bytes=0-0"}):
+                st_e, _, raw_e = _http(
+                    f"{h.base_url}/{kp.npub}/basalt-bad/resolve/{rev_bad}/{empty_name}",
+                    headers=hdrs,
+                )
+                assert st_e == 502, (empty_name, hdrs)
+                assert "verification failed:" in json.loads(raw_e.decode("utf-8"))["error"]
+            with pytest.raises(safety.SafetyError, match="empty"):
+                asyncio.run(
+                    h.proxy.streamer.ensure_header_valid(
+                        h.proxy._range_reader,
+                        btmh_bad,
+                        empty_name,
+                        empty_name,
+                        0,
+                        parse_torrent(raw_bad),
+                    )
+                )
+        st_eg, _, raw_eg = _http(f"{h.base_url}/{kp.npub}/basalt-bad/resolve/{rev_bad}/empty.gguf")
+        assert st_eg == 200 and raw_eg == b""
+        st_egr, _, _ = _http(
+            f"{h.base_url}/{kp.npub}/basalt-bad/resolve/{rev_bad}/empty.gguf",
+            headers={"Range": "bytes=0-0"},
+        )
+        assert st_egr == 416

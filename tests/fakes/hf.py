@@ -69,9 +69,15 @@ class FakeHF:
         # (repo, commit, path) -> custom redirect URL (e.g. for SSRF tests)
         self._override_redirects: dict[tuple[str, str, str], str] = {}
         self._extra_resolve_headers: dict[tuple[str, str, str], dict[str, str]] = {}
+        self._dataset_files: dict[tuple[str, str, str], bytes] = {}
+        self._dataset_lfs_flags: dict[tuple[str, str, str], bool] = {}
+        self._dataset_virtual_sizes: dict[tuple[str, str, str], int | None] = {}
+        self._dataset_repos: dict[str, dict[str, Any]] = {}
+        self._dataset_override_redirects: dict[tuple[str, str, str], str] = {}
+        self._dataset_extra_resolve_headers: dict[tuple[str, str, str], dict[str, str]] = {}
         self._xet_cas: dict[str, str] = {}
         self._tree_page_size: dict[str, int] = {}
-        self._valid_tokens: dict[str, tuple[str, str, str, float]] = {}
+        self._valid_tokens: dict[str, tuple[str, str, str, str, float]] = {}
         self.hf_requests: list[dict[str, Any]] = []
         self.cdn_requests: list[dict[str, Any]] = []
         self._hf_server: _DaemonHTTPServer | None = None
@@ -161,6 +167,99 @@ class FakeHF:
         with self._lock:
             self._extra_resolve_headers[(repo, commit, rel_path)] = dict(headers)
 
+    def configure_dataset(
+        self,
+        repo: str,
+        *,
+        default_commit: str | None = None,
+        refs: dict[str, str] | None = None,
+        tags: dict[str, str] | None = None,
+        license_name: str | None = None,
+        card_data: dict[str, Any] | None = None,
+        extra_tags: list[str] | None = None,
+        gated: bool | str = False,
+        private: bool = False,
+        disabled: bool = False,
+    ) -> None:
+        with self._lock:
+            meta = self._dataset_repos.setdefault(
+                repo,
+                {
+                    "refs": {},
+                    "tags": {},
+                    "cardData": {},
+                    "extra_tags": None,
+                    "gated": False,
+                    "private": False,
+                    "disabled": False,
+                },
+            )
+            if default_commit is not None:
+                meta["refs"]["main"] = default_commit
+            if refs:
+                meta["refs"].update(refs)
+            if tags:
+                meta["tags"].update(tags)
+            if card_data is not None:
+                meta["cardData"] = dict(card_data)
+            if license_name is not None:
+                meta["cardData"]["license"] = license_name
+            if extra_tags is not None:
+                meta["extra_tags"] = list(extra_tags)
+            meta["gated"] = gated
+            meta["private"] = private
+            meta["disabled"] = disabled
+
+    def add_dataset_file(
+        self,
+        repo: str,
+        commit: str,
+        rel_path: str,
+        content: bytes,
+        *,
+        is_lfs: bool | None = None,
+        virtual_size: int | None = None,
+        omit_size: bool = False,
+    ) -> None:
+        with self._lock:
+            self._dataset_files[(repo, commit, rel_path)] = content
+            self._dataset_lfs_flags[(repo, commit, rel_path)] = (
+                is_lfs
+                if is_lfs is not None
+                else rel_path.endswith((".parquet", ".arrow", ".ipc", ".feather", ".zip", ".tar"))
+            )
+            if omit_size:
+                self._dataset_virtual_sizes[(repo, commit, rel_path)] = -1
+            elif virtual_size is not None:
+                self._dataset_virtual_sizes[(repo, commit, rel_path)] = int(virtual_size)
+            else:
+                self._dataset_virtual_sizes.pop((repo, commit, rel_path), None)
+            meta = self._dataset_repos.setdefault(
+                repo,
+                {
+                    "refs": {},
+                    "tags": {},
+                    "cardData": {},
+                    "extra_tags": None,
+                    "gated": False,
+                    "private": False,
+                    "disabled": False,
+                },
+            )
+            meta["refs"].setdefault("main", commit)
+
+    def set_dataset_redirect_override(
+        self, repo: str, commit: str, rel_path: str, location: str
+    ) -> None:
+        with self._lock:
+            self._dataset_override_redirects[(repo, commit, rel_path)] = location
+
+    def set_dataset_resolve_headers(
+        self, repo: str, commit: str, rel_path: str, headers: dict[str, str]
+    ) -> None:
+        with self._lock:
+            self._dataset_extra_resolve_headers[(repo, commit, rel_path)] = dict(headers)
+
     def enable_xet_tree(self, repo: str, cas_url: str) -> None:
         with self._lock:
             self._xet_cas[repo] = cas_url
@@ -174,22 +273,28 @@ class FakeHF:
         with self._lock:
             self._valid_tokens.clear()
 
-    def _resolve_commit(self, repo: str, rev: str) -> str | None:
-        meta = self._repos.get(repo)
+    def _resolve_commit(self, repo: str, rev: str, *, repo_type: str = "model") -> str | None:
+        repos = self._dataset_repos if repo_type == "dataset" else self._repos
+        files = self._dataset_files if repo_type == "dataset" else self._files
+        overrides = (
+            self._dataset_override_redirects if repo_type == "dataset" else self._override_redirects
+        )
+        meta = repos.get(repo)
         if meta is None:
             return None
         if rev in meta["refs"]:
             return meta["refs"][rev]
         if rev in meta["tags"]:
             return meta["tags"][rev]
-        if any(r == repo and c == rev for (r, c, _) in self._files) or any(
-            r == repo and c == rev for (r, c, _) in self._override_redirects
+        if any(r == repo and c == rev for (r, c, _) in files) or any(
+            r == repo and c == rev for (r, c, _) in overrides
         ):
             return rev
         return None
 
-    def _repo_files(self, repo: str, commit: str) -> dict[str, bytes]:
-        return {p: d for (r, c, p), d in self._files.items() if r == repo and c == commit}
+    def _repo_files(self, repo: str, commit: str, *, repo_type: str = "model") -> dict[str, bytes]:
+        files = self._dataset_files if repo_type == "dataset" else self._files
+        return {p: d for (r, c, p), d in files.items() if r == repo and c == commit}
 
     def start(self) -> FakeHF:
         fake = self
@@ -200,23 +305,28 @@ class FakeHF:
             def log_message(self, fmt: str, *args: Any) -> None:
                 return
 
-            def _handle_api(self, method: str, path: str, query: str) -> None:
-                # /api/models/{org}/{model}[/refs|/revision/{rev}|/tree/{rev}[/{sub}]|/paths-info/{rev}]
-                rest = path[len("/api/models/") :].strip("/")
+            def _handle_api(
+                self, method: str, path: str, query: str, *, repo_type: str = "model"
+            ) -> None:
+                # /api/{models|datasets}/{org}/{name}[/refs|/revision/{rev}|/tree/{rev}[/{sub}]|/paths-info/{rev}]
+                prefix = "/api/datasets/" if repo_type == "dataset" else "/api/models/"
+                rest = path[len(prefix) :].strip("/")
                 parts = [unquote(p) for p in rest.split("/")]
                 qs = parse_qs(query)
+                repos_map = fake._dataset_repos if repo_type == "dataset" else fake._repos
+                lfs_map = fake._dataset_lfs_flags if repo_type == "dataset" else fake._lfs_flags
 
                 with fake._lock:
-                    if len(parts) >= 2 and f"{parts[0]}/{parts[1]}" in fake._repos:
+                    if len(parts) >= 2 and f"{parts[0]}/{parts[1]}" in repos_map:
                         repo, tail = f"{parts[0]}/{parts[1]}", parts[2:]
-                    elif len(parts) >= 1 and parts[0] in fake._repos:
+                    elif len(parts) >= 1 and parts[0] in repos_map:
                         repo, tail = parts[0], parts[1:]
                     else:
                         self._reply_json(
                             404, {"X-Error-Code": "RepoNotFound"}, {"error": "repo not found"}
                         )
                         return
-                    meta = fake._repos[repo]
+                    meta = repos_map[repo]
 
                     if tail == ["refs"]:
                         payload = {
@@ -236,7 +346,7 @@ class FakeHF:
 
                     if not tail or (len(tail) == 2 and tail[0] == "revision"):
                         rev = tail[1] if tail else "main"
-                        commit = fake._resolve_commit(repo, rev)
+                        commit = fake._resolve_commit(repo, rev, repo_type=repo_type)
                         if commit is None:
                             self._reply_json(
                                 404,
@@ -244,31 +354,45 @@ class FakeHF:
                                 {"error": "rev not found"},
                             )
                             return
-                        files = fake._repo_files(repo, commit)
+                        files = fake._repo_files(repo, commit, repo_type=repo_type)
                         blobs = qs.get("blobs", [""])[0].lower() in ("1", "true")
                         siblings = []
                         for fp, data in sorted(files.items()):
                             item: dict[str, Any] = {"rfilename": fp}
                             if blobs:
-                                item["size"] = len(data)
+                                v_sz = (
+                                    fake._dataset_virtual_sizes.get((repo, commit, fp))
+                                    if repo_type == "dataset"
+                                    else None
+                                )
+                                omit_sz = v_sz == -1
+                                eff_sz = len(data) if (v_sz is None or omit_sz) else v_sz
+                                if not omit_sz:
+                                    item["size"] = eff_sz
                                 item["blobId"] = _git_blob_sha1(data)
-                                if fake._lfs_flags.get((repo, commit, fp), False):
-                                    item["lfs"] = {
+                                if lfs_map.get((repo, commit, fp), False):
+                                    lfs_obj: dict[str, Any] = {
                                         "sha256": hashlib.sha256(data).hexdigest(),
-                                        "size": len(data),
                                         "pointerSize": 134,
                                     }
+                                    if not omit_sz:
+                                        lfs_obj["size"] = eff_sz
+                                    item["lfs"] = lfs_obj
                             siblings.append(item)
                         lic = meta["cardData"].get("license")
+                        if repo_type == "dataset" and meta.get("extra_tags") is not None:
+                            tags_out = list(meta["extra_tags"])
+                        else:
+                            tags_out = [f"license:{lic}"] if isinstance(lic, str) else []
                         payload = {
                             "id": repo,
-                            "modelId": repo,
+                            **({"modelId": repo} if repo_type == "model" else {}),
                             "author": parts[0],
                             "sha": commit,
                             "private": meta["private"],
                             "disabled": meta["disabled"],
                             "gated": meta["gated"],
-                            "tags": [f"license:{lic}"] if isinstance(lic, str) else [],
+                            "tags": tags_out,
                             "cardData": dict(meta["cardData"]),
                             "siblings": siblings,
                         }
@@ -407,12 +531,22 @@ class FakeHF:
                     self._reply_json(200, {}, {"method": method, "len": len(raw_b)})
                     return
                 if path.startswith("/api/models/"):
-                    self._handle_api(method, path, parsed.query)
+                    self._handle_api(method, path, parsed.query, repo_type="model")
                     return
-                if path.startswith("/api/resolve-cache/models/"):
-                    cp = path[len("/api/resolve-cache/models/") :].split("/", 3)
+                if path.startswith("/api/datasets/"):
+                    self._handle_api(method, path, parsed.query, repo_type="dataset")
+                    return
+                if path.startswith("/api/resolve-cache/models/") or path.startswith(
+                    "/api/resolve-cache/datasets/"
+                ):
+                    is_ds_rc = path.startswith("/api/resolve-cache/datasets/")
+                    rc_prefix = (
+                        "/api/resolve-cache/datasets/" if is_ds_rc else "/api/resolve-cache/models/"
+                    )
+                    cp = path[len(rc_prefix) :].split("/", 3)
+                    files_rc = fake._dataset_files if is_ds_rc else fake._files
                     cdata = (
-                        fake._files.get(
+                        files_rc.get(
                             (f"{unquote(cp[0])}/{unquote(cp[1])}", unquote(cp[2]), unquote(cp[3]))
                         )
                         if len(cp) == 4
@@ -433,7 +567,11 @@ class FakeHF:
                     return
 
                 parts = [unquote(p) for p in path.lstrip("/").split("/")]
-                if len(parts) >= 5 and parts[2] == "resolve":
+                repo_type = "model"
+                if len(parts) >= 6 and parts[0] == "datasets" and parts[3] == "resolve":
+                    repo_type = "dataset"
+                    repo, rev, rel_path = f"{parts[1]}/{parts[2]}", parts[4], "/".join(parts[5:])
+                elif len(parts) >= 5 and parts[2] == "resolve":
                     repo, rev, rel_path = f"{parts[0]}/{parts[1]}", parts[3], "/".join(parts[4:])
                 elif len(parts) >= 4 and parts[1] == "resolve":
                     repo, rev, rel_path = parts[0], parts[2], "/".join(parts[3:])
@@ -442,16 +580,27 @@ class FakeHF:
                     return
 
                 with fake._lock:
-                    commit = fake._resolve_commit(repo, rev) or rev
+                    commit = fake._resolve_commit(repo, rev, repo_type=repo_type) or rev
                     key = (repo, commit, rel_path)
-                    override = fake._override_redirects.get(key)
-                    data = fake._files.get(key)
+                    overrides = (
+                        fake._dataset_override_redirects
+                        if repo_type == "dataset"
+                        else fake._override_redirects
+                    )
+                    files_map = fake._dataset_files if repo_type == "dataset" else fake._files
+                    extra_hdrs_map = (
+                        fake._dataset_extra_resolve_headers
+                        if repo_type == "dataset"
+                        else fake._extra_resolve_headers
+                    )
+                    override = overrides.get(key)
+                    data = files_map.get(key)
                     if override is not None:
                         loc = override
                     elif data is not None:
                         tok = secrets.token_hex(8)
                         exp = time.time() + fake.token_ttl
-                        fake._valid_tokens[tok] = (repo, commit, rel_path, exp)
+                        fake._valid_tokens[tok] = (repo_type, repo, commit, rel_path, exp)
                         loc = f"{fake.cdn_url}/cdn/{tok}/{repo}/{commit}/{rel_path}?exp={int(exp)}"
                     else:
                         loc = None
@@ -469,7 +618,7 @@ class FakeHF:
                     if data is not None:
                         resp_hdrs["X-Linked-Etag"] = f'"{hashlib.sha256(data).hexdigest()}"'
                         resp_hdrs["X-Linked-Size"] = str(len(data))
-                if extra := fake._extra_resolve_headers.get(key):
+                if extra := extra_hdrs_map.get(key):
                     resp_hdrs.update(extra)
                 self._reply(fake.redirect_code, resp_hdrs, b"")
 
@@ -525,9 +674,13 @@ class FakeHF:
                 qs = parse_qs(parsed.query)
                 with fake._lock:
                     meta = fake._valid_tokens.get(tok)
-                    data = fake._files.get((meta[0], meta[1], meta[2])) if meta else None
+                    if meta is not None:
+                        fmap = fake._dataset_files if meta[0] == "dataset" else fake._files
+                        data = fmap.get((meta[1], meta[2], meta[3]))
+                    else:
+                        data = None
 
-                if meta is None or data is None or time.time() > meta[3]:
+                if meta is None or data is None or time.time() > meta[4]:
                     self._reply(403, {}, b"signed URL expired")
                     return
                 if "exp" in qs and time.time() > float(qs["exp"][0]):

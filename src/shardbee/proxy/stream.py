@@ -158,7 +158,7 @@ class VerifiedStreamer:
         """Validate safetensors/GGUF/Basalt/NPZ/protobuf/text header BEFORE sending any byte."""
         safety.classify_file_role(rel_path)
         suffix = Path(rel_path.lower()).suffix
-        if file_size == 0 and suffix in (".basalt", ".npz"):
+        if file_size == 0 and suffix in (*safety.SAFETENSORS_EXTENSIONS, ".basalt", ".npz"):
             raise safety.SafetyError(f"empty {suffix} file rejected: {rel_path}")
         cache_key = (meta.btmh, torrent_path, rel_path)
         cached_pieces: dict[int, bytes] = {}
@@ -172,7 +172,7 @@ class VerifiedStreamer:
 
         p0 = await self._read_verified_piece(reader, key, torrent_path, 0, file_size, meta, timeout)
         cached_pieces[0] = p0
-        if suffix == ".safetensors":
+        if suffix in safety.SAFETENSORS_EXTENSIONS:
             needed = safety.safetensors_header_needed_bytes(p0[:8])
             if needed > file_size:
                 raise safety.SafetyError(
@@ -265,7 +265,7 @@ class VerifiedStreamer:
             safety.classify_file_role(rel_path)
             if file_size == 0:
                 suffix = Path(rel_path.lower()).suffix
-                if suffix in (".basalt", ".npz"):
+                if suffix in (*safety.SAFETENSORS_EXTENSIONS, ".basalt", ".npz"):
                     raise safety.SafetyError(f"empty {suffix} file rejected: {rel_path}")
                 if range_hdr:
                     return web.Response(status=416, headers={"Content-Range": "bytes */0"})
@@ -314,7 +314,8 @@ class VerifiedStreamer:
         need_full_validate = (
             is_full
             and file_size <= _MAX_FULL_TEXT_VALIDATE
-            and Path(rel_path.lower()).suffix not in (".safetensors", ".gguf", ".basalt", ".npz")
+            and Path(rel_path.lower()).suffix
+            not in (*safety.SAFETENSORS_EXTENSIONS, ".gguf", ".basalt", ".npz")
         )
         hasher, full_buf, pending = (
             (hashlib.sha256() if is_full else None),

@@ -24,14 +24,24 @@ from urllib.parse import quote, urlsplit
 
 from shardbee import net, safety
 from shardbee.constants import (
+    DATASET_REPO_PREFIX,
     DEFAULT_HF_ENDPOINT,
+    DEFAULT_HF_MAX_DATASET_BYTES,
+    DEFAULT_TORRENT_BLOB_BASE_URL,
     MAX_HF_NPZ_FILES,
     NEUTRAL_USER_AGENT,
     PROFILE_PF_HYBRID,
     TORRENT_BLOB_MAX_BYTES,
 )
 from shardbee.crawler.policy import merge_crawler_trackers
-from shardbee.licenses import extract_hf_license
+from shardbee.licenses import dataset_license_from_hf, extract_hf_license
+from shardbee.manifest import (
+    DatasetPolicyError,
+    extract_hf_size_category,
+    parse_hf_dataset_siblings,
+    plan_dataset_event_budget,
+    select_dataset_files,
+)
 from shardbee.summaries import (
     README_SUMMARY_MAX_BYTES,
     extract_readme_summary,
@@ -108,6 +118,11 @@ class HFRepoPlan:
     downloads: int = 0
     summary: str = ""
     skipped_unsafe: tuple[str, ...] = ()
+    repo_type: str = "model"
+    upstream_repo: str = ""
+    size_category: str | None = None
+    skipped_files: int = 0
+    skipped_bytes: int = 0
 
     @property
     def transfer_bytes(self) -> int:
@@ -204,6 +219,7 @@ def inspect_hf_repo(
     repo: str,
     *,
     revision: str = "main",
+    repo_type: str = "model",
     hf_endpoint: str = DEFAULT_HF_ENDPOINT,
     max_model_bytes: int,
     allow_loopback: bool = False,
@@ -211,8 +227,27 @@ def inspect_hf_repo(
     resolver: Callable[[str, int], Any] | None = None,
 ) -> HFRepoPlan:
     """Fetch pinned HF commit metadata (?blobs=true), enforce access & safe-file policy, return HFRepoPlan."""
-    org, model = validate_hf_repo_id(repo)
-    norm_repo = f"{org}/{model}"
+    if repo_type not in ("model", "dataset"):
+        raise HFSkippedError("invalid_repo", f"unsupported HF repo_type: {repo_type!r}")
+    is_ds = repo_type == "dataset"
+    raw_repo = repo.strip() if isinstance(repo, str) else ""
+    if is_ds:
+        bare = (
+            raw_repo[len(DATASET_REPO_PREFIX) :]
+            if raw_repo.startswith(DATASET_REPO_PREFIX)
+            else raw_repo
+        )
+        org, model = validate_hf_repo_id(bare)
+        upstream_repo = f"{org}/{model}"
+        norm_repo = f"{DATASET_REPO_PREFIX}{upstream_repo}"
+    else:
+        if raw_repo.startswith(DATASET_REPO_PREFIX):
+            raise HFSkippedError(
+                "invalid_repo",
+                'model names can\'t start with "datasets/"; use --dataset to publish a dataset',
+            )
+        org, model = validate_hf_repo_id(repo)
+        upstream_repo = norm_repo = f"{org}/{model}"
     rev_clean = (revision or "main").strip()
     if (
         not rev_clean
@@ -224,11 +259,12 @@ def inspect_hf_repo(
         raise HFSkippedError("invalid_revision", f"invalid HF revision: {revision!r}")
 
     base = hf_endpoint.rstrip("/")
+    api_seg = "datasets" if is_ds else "models"
     if rev_clean == "main":
-        api_url = f"{base}/api/models/{quote(org, safe='')}/{quote(model, safe='')}?blobs=true"
+        api_url = f"{base}/api/{api_seg}/{quote(org, safe='')}/{quote(model, safe='')}?blobs=true"
     else:
         api_url = (
-            f"{base}/api/models/{quote(org, safe='')}/{quote(model, safe='')}"
+            f"{base}/api/{api_seg}/{quote(org, safe='')}/{quote(model, safe='')}"
             f"/revision/{quote(rev_clean, safe='')}?blobs=true"
         )
 
@@ -259,6 +295,91 @@ def inspect_hf_repo(
     commit = str(doc.get("sha") or "").strip().lower()
     if not _HEX40_RE.match(commit):
         raise HFSkippedError("missing_commit_sha", f"{norm_repo} missing valid 40-hex commit sha")
+
+    if is_ds:
+        lic, is_open = dataset_license_from_hf(doc)
+        if not is_open:
+            raise HFSkippedError(
+                "contested_license",
+                f"{norm_repo} has a license that isn't on ShardBee's open list ({lic}); "
+                "only an independent publisher can publish it",
+            )
+        raw_siblings = doc.get("siblings")
+        if isinstance(raw_siblings, list) and len(raw_siblings) > MAX_HF_SIBLINGS:
+            raise HFSkippedError(
+                "too_many_files",
+                f"{norm_repo} has too many siblings ({len(raw_siblings)} > {MAX_HF_SIBLINGS})",
+            )
+        ds_cap = (
+            min(max_model_bytes, DEFAULT_HF_MAX_DATASET_BYTES)
+            if max_model_bytes > 0
+            else DEFAULT_HF_MAX_DATASET_BYTES
+        )
+        try:
+            all_entries, sib_by_path = parse_hf_dataset_siblings(norm_repo, raw_siblings)
+            sel = select_dataset_files(norm_repo, all_entries, max_bytes=ds_cap)
+        except DatasetPolicyError as exc:
+            raise HFSkippedError(exc.reason, str(exc)) from exc
+        except safety.SafetyError as exc:
+            raise HFSkippedError("path_collision", str(exc)) from exc
+        ds_files: list[HFFilePlan] = []
+        for rfn, sz, role in sel.selected:
+            item = sib_by_path[rfn]
+            lfs = item.get("lfs") if isinstance(item.get("lfs"), dict) else None
+            exp_sha256: str | None = None
+            exp_git_sha1: str | None = None
+            if lfs is not None:
+                cand_sha = str(lfs.get("sha256") or lfs.get("oid") or "").strip().lower()
+                if not _HEX64_RE.match(cand_sha):
+                    raise HFSkippedError(
+                        "missing_lfs_sha256", f"{norm_repo}/{rfn} LFS entry missing 64-hex sha256"
+                    )
+                exp_sha256 = cand_sha
+            else:
+                cand_git = str(item.get("blobId") or "").strip().lower()
+                if not _HEX40_RE.match(cand_git):
+                    raise HFSkippedError(
+                        "missing_git_blob_sha1",
+                        f"{norm_repo}/{rfn} non-LFS entry missing valid 40-hex blobId",
+                    )
+                exp_git_sha1 = cand_git
+            ds_files.append(HFFilePlan(rfn, sz, role, exp_sha256, exp_git_sha1))
+        size_cat = extract_hf_size_category(doc)
+        try:
+            plan_dataset_event_budget(
+                norm_repo,
+                sel.selected,
+                license_spdx=lic,
+                skipped_files=sel.skipped_files,
+                skipped_bytes=sel.skipped_bytes,
+                size_category=size_cat,
+                upstream_repo=upstream_repo,
+                revision=commit,
+                trackers=merge_crawler_trackers(()),
+                torrent_urls=[f"{DEFAULT_TORRENT_BLOB_BASE_URL}/{'0' * 64}.torrent"],
+                ext={"source": "hf_stream"},
+            )
+        except DatasetPolicyError as exc:
+            raise HFSkippedError(exc.reason, str(exc)) from exc
+        downloads = doc.get("downloads")
+        dl_int = (
+            int(downloads) if isinstance(downloads, int) and not isinstance(downloads, bool) else 0
+        )
+        return HFRepoPlan(
+            repo=norm_repo,
+            revision=rev_clean,
+            commit=commit,
+            license=lic,
+            files=tuple(ds_files),
+            total_bytes=sel.included_bytes,
+            weights_set_sha256=compute_weights_set_sha256(ds_files),
+            downloads=max(0, dl_int),
+            repo_type="dataset",
+            upstream_repo=upstream_repo,
+            size_category=size_cat,
+            skipped_files=sel.skipped_files,
+            skipped_bytes=sel.skipped_bytes,
+        )
 
     lic = extract_hf_license(
         tags=doc.get("tags") if isinstance(doc.get("tags"), list) else (),
@@ -354,7 +475,7 @@ def inspect_hf_repo(
     if not any(f.role == "weights" for f in selected):
         raise HFSkippedError(
             "no_safe_weights",
-            f"{norm_repo} has no .safetensors, .gguf or .basalt weight files",
+            f"{norm_repo} has no .safetensors, .st, .gguf or .basalt weight files",
         )
 
     selected.sort(key=lambda f: torrent_order(f.path.split("/")))
@@ -786,7 +907,7 @@ def _iter_validated_file_stream(fplan: HFFilePlan, raw_iter: Iterator[bytes]) ->
     lower_name = Path(rel_path).name.lower()
     suffix = Path(rel_path.lower()).suffix
 
-    if suffix == ".safetensors":
+    if suffix in safety.SAFETENSORS_EXTENSIONS:
         hdr_buf = bytearray()
         needed: int | None = None
         validated = False
@@ -958,13 +1079,29 @@ def _iter_validated_file_stream(fplan: HFFilePlan, raw_iter: Iterator[bytes]) ->
         buf.clear()
 
 
+def _iter_validated_dataset_stream(
+    repo: str, fplan: HFFilePlan, raw_iter: Iterator[bytes]
+) -> Iterator[bytes]:
+    try:
+        checker = safety.DatasetFileChecker(fplan.path, fplan.size)
+        for chunk in raw_iter:
+            checker.feed(chunk)
+            yield chunk
+        checker.finish()
+    except safety.SafetyError as exc:
+        raise HFSkippedError(
+            "invalid_dataset_file",
+            f"{repo}/{fplan.path} doesn't match its file type: {exc}",
+        ) from exc
+
+
 def stream_build_hf_torrent(
     plan: HFRepoPlan,
     *,
     hf_endpoint: str = DEFAULT_HF_ENDPOINT,
     trackers: Sequence[str] = (),
     rate_bps: int = 20 * 1024 * 1024,
-    daily_budget_bytes: int = 400_000_000_000,
+    daily_budget_bytes: int = 600_000_000_000,
     budget_used_fn: Callable[[], int] | None = None,
     budget_add_fn: Callable[[int], int] | None = None,
     on_progress: Callable[[int, int], None] | None = None,
@@ -981,7 +1118,8 @@ def stream_build_hf_torrent(
     monotonic_clock: Callable[[], float] = time.monotonic,
 ) -> HFStreamResult:
     """Stream all safe files of `plan` in bounded RAM with 0 disk weight bytes and build pf-hybrid-1 torrent."""
-    org, model = validate_hf_repo_id(plan.repo)
+    upstream = plan.upstream_repo or plan.repo
+    org, model = validate_hf_repo_id(upstream)
     base = hf_endpoint.rstrip("/")
     eff_trackers = list(merge_crawler_trackers(trackers))
 
@@ -1051,8 +1189,9 @@ def stream_build_hf_torrent(
 
     def _file_url(rel_path: str) -> str:
         encoded_path = "/".join(quote(seg, safe="") for seg in rel_path.split("/"))
+        prefix = "datasets/" if plan.repo_type == "dataset" else ""
         return (
-            f"{base}/{quote(org, safe='')}/{quote(model, safe='')}"
+            f"{base}/{prefix}{quote(org, safe='')}/{quote(model, safe='')}"
             f"/resolve/{quote(plan.commit, safe='')}/{encoded_path}"
         )
 
@@ -1078,7 +1217,11 @@ def stream_build_hf_torrent(
                 window_bytes=window_bytes,
                 resolver=resolver,
             )
-            validated_it = _iter_validated_file_stream(fplan, raw_it)
+            validated_it = (
+                _iter_validated_dataset_stream(plan.repo, fplan, raw_it)
+                if plan.repo_type == "dataset"
+                else _iter_validated_file_stream(fplan, raw_it)
+            )
             if not capture_readme:
                 return validated_it
             buf = bytearray()
@@ -1105,7 +1248,7 @@ def stream_build_hf_torrent(
     try:
         dropped_npz: list[str] = []
         for fplan in plan.files:
-            if not fplan.path.lower().endswith(".npz"):
+            if plan.repo_type == "dataset" or not fplan.path.lower().endswith(".npz"):
                 continue
             npz_buf = bytearray()
             try:
@@ -1172,7 +1315,7 @@ def stream_build_hf_torrent(
             PROFILE_PF_HYBRID,
             sources,
             eff_trackers,
-            repo=plan.repo,
+            repo=upstream,
             web_seeds=[],  # Explicit M10 D5 scope: keep web_seeds=[] on pf-hybrid-1 manifests.
         )
     finally:

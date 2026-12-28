@@ -10,6 +10,7 @@ Decentralized, BitTorrent-based open ML model hub with Nostr-signed provenance, 
 - **Drop-in HF tooling:** Point `HF_ENDPOINT` at the local daemon and keep using `huggingface_hub`, `transformers`, `hf`, `llama.cpp -hf`, and vLLM unchanged (Python 3.13, 3.14, and non-Python clients all work).
 - **Join existing Pirate Face & OpenFace swarms:** `shardbee import hf` reuses existing Pirate Face or OpenFace infohashes when available and skips unsafe/unlisted files (`.bin`, `.pt`, `.pkl`, …) at priority 0 so zero unsafe bytes are fetched or served.
 - **Paid seeding bounties:** Sponsors pay seeders in USDT/USDC for proven availability. Open and permissionless — enroll with a Nostr key, BitTorrent endpoint, and payout address.
+- **Separate datasets section:** Browse, filter, and download signed datasets separately from models at `/datasets` and `/api/v1/datasets`, with publisher-declared row ranges, Python loading snippets, and independent-publisher notices.
 
 ---
 
@@ -74,6 +75,23 @@ For very large shards (>50 GB) or tools like Ollama that read the HF cache direc
 shardbee pull --hf-cache npub1.../my-model --revision main
 ```
 
+### Datasets (publish, import, and pull)
+
+Datasets use the `datasets/` namespace and dedicated dataset schemas (`shardbee.dataset.manifest.v1` / `shardbee.dataset.refs.v1`):
+
+```bash
+# Publish a local dataset directory (prefixes datasets/ if omitted; skips unsupported files)
+shardbee publish ./my-dataset-dir --repo org/my-dataset --license CC-BY-4.0 --dataset
+
+# Import a public HF dataset revision (no HF token sent; no NIP-35 mirror)
+shardbee import hf --dataset org/my-dataset@main
+
+# Pull any dataset by full npub path into the HF datasets cache (prints snapshot path and loading hint)
+shardbee pull --hf-cache npub1.../datasets/org/my-dataset --revision main
+```
+
+See [docs/curation.md](./docs/curation.md) for dataset curation (`approve-dataset`, `reject-dataset`, `clear-dataset-imports`), `--trusted-crawler`, and the dataset file and open license policies. The public catalog lists visible datasets separately from models at `/datasets` and `/api/v1/datasets` (see [docs/catalog-deploy.md](./docs/catalog-deploy.md)).
+
 ### 3. Publish a native model (no website or account)
 
 ```bash
@@ -85,7 +103,7 @@ shardbee publish ./my-model-dir \
   --tracker https://tracker.example/announce
 ```
 
-`publish` runs the D9 safety gate (`.safetensors`, `.gguf`, and `.basalt` weights, number-only `.npz` archives, tokenizers, configs, and plain-text docs/checksums including `.nfo` and `SHA256SUMS`; hidden files and directories are skipped and reported), builds a deterministic `shardbee-1` hybrid v1+v2 torrent, exports an offline bundle (`.shardbee/manifest.nostr.json` + `.shardbee/release.torrent`), signs Kind A/B/2003 events, pins the release for seeding, publishes to your configured/default relays, and reports per-event relay ACK counts (`publication_status`: `published`/`partial`/`local_only`). `--license` is optional and display-only (any custom or SPDX string is preserved as written; omitting it records `unspecified`, shown in the catalog as "License not specified"). Because DHT and local peer discovery default to disabled, supply at least one `--tracker` or `--web-seed` for peer discovery across machines.
+`publish` runs the D9 safety gate (`.safetensors` (including `.st`), `.gguf`, and `.basalt` weights, number-only `.npz` archives, tokenizers, configs, and plain-text docs/checksums including `.nfo` and `SHA256SUMS`; hidden files and directories are skipped and reported), builds a deterministic `shardbee-1` hybrid v1+v2 torrent, exports an offline bundle (`.shardbee/manifest.nostr.json` + `.shardbee/release.torrent`), signs Kind A/B/2003 events, pins the release for seeding, publishes to your configured/default relays, and reports per-event relay ACK counts (`publication_status`: `published`/`partial`/`local_only`). `--license` is optional and display-only (any custom or SPDX string is preserved as written; omitting it records `unspecified`, shown in the catalog as "License not specified"). Because DHT and local peer discovery default to disabled, supply at least one `--tracker` or `--web-seed` for peer discovery across machines.
 
 To publish or update your public Nostr profile (for example, to advertise a NIP-05 domain):
 
@@ -303,7 +321,8 @@ shardbee bounty serve --all --auto-enroll \
 
 # 5. Inspect accrued Kind 33013 vouchers and prepare calldata / cast send to claim before claim_deadline
 #    (claims stay explicit; by default `bounty claim` only prepares calldata and does not broadcast;
-#    pass --private-key-env <ENV> --wait to sign and broadcast directly):
+#    pass --private-key-env <ENV> --wait to sign and broadcast directly;
+#    or check signed earnings and claim from a browser wallet at /claim on the catalog):
 shardbee bounty vouchers <bounty_id> --address 0xYourEvmAddress
 shardbee bounty claim <bounty_id> --rpc-url "$BASE_RPC_URL"
 # Or submit directly via EIP-1559:

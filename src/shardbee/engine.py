@@ -17,7 +17,7 @@ import libtorrent as lt
 
 from shardbee import safety
 from shardbee.constants import APP_NAME
-from shardbee.manifest import is_external, primary_torrent_entry
+from shardbee.manifest import classify_manifest_path, is_external, primary_torrent_entry
 from shardbee.torrent.profile import TorrentMeta, bencode, parse_torrent
 from shardbee.torrent.v1 import check_v1_partial_selection, parse_v1_torrent
 
@@ -25,6 +25,22 @@ _Waiter = tuple[asyncio.AbstractEventLoop, asyncio.Future[Any]]
 _TRACKER_SCHEMES, _HTTP_SCHEMES = frozenset({"http", "https", "udp"}), frozenset({"http", "https"})
 MAX_ENGINE_TRACKERS = 32
 MAX_ENGINE_WEBSEEDS = 16
+MAX_RESUME_BYTES = 536_870_911
+_RESUME_LIMITS = {
+    "max_decode_tokens": 20_000_000,
+    "max_buffer_size": MAX_RESUME_BYTES,
+}
+
+
+def read_resume(buf: bytes) -> Any:
+    return lt.read_resume_data(buf, dict(_RESUME_LIMITS))
+
+
+def _compact_resume(params: Any) -> bytes:
+    entry = lt.write_resume_data(params)
+    entry.pop(b"trees", None)
+    entry.pop("trees", None)
+    return lt.bencode(entry)
 
 
 def _url_scheme_host_port(url: str, *, schemes: frozenset[str]) -> tuple[str, str, int] | None:
@@ -86,6 +102,10 @@ class TorrentStatus:
     download_rate: int
     upload_rate: int
     is_paused: bool = False
+    total_wanted_done: int | None = None
+    error: str = ""
+    download_payload_rate: int | None = None
+    upload_payload_rate: int | None = None
 
 
 @runtime_checkable
@@ -352,7 +372,7 @@ class LibtorrentEngine:
     ) -> str:
         ses, meta = self._require_session(), parse_torrent(torrent_bytes)
         norm_sp = os.path.abspath(os.fspath(save_path))
-        atp = lt.read_resume_data(resume_data) if resume_data else lt.add_torrent_params()
+        atp = read_resume(resume_data) if resume_data else lt.add_torrent_params()
         atp.ti, atp.save_path = lt.torrent_info(torrent_bytes), norm_sp
         atp.flags = (
             (atp.flags & ~(lt.torrent_flags.paused | lt.torrent_flags.auto_managed))
@@ -433,7 +453,7 @@ class LibtorrentEngine:
             check_v1_partial_selection(meta, selected)
 
         norm_sp = os.path.abspath(os.fspath(save_path))
-        atp = lt.read_resume_data(resume_data) if resume_data else lt.add_torrent_params()
+        atp = read_resume(resume_data) if resume_data else lt.add_torrent_params()
         atp.ti, atp.save_path = lt.torrent_info(torrent_bytes), norm_sp
         atp.flags = (
             (atp.flags & ~(lt.torrent_flags.paused | lt.torrent_flags.auto_managed))
@@ -721,6 +741,7 @@ class LibtorrentEngine:
     def status(self, key: str) -> TorrentStatus:
         h = self._get_handle(key)
         st, ih = h.status(), h.info_hashes()
+        errc = st.errc
         return TorrentStatus(
             key,
             str(ih.v1) if ih.has_v1() else "",
@@ -736,6 +757,10 @@ class LibtorrentEngine:
             int(st.download_rate),
             int(st.upload_rate),
             bool(st.flags & lt.torrent_flags.paused),
+            total_wanted_done=int(st.total_wanted_done),
+            error=str(errc.message()) if errc.value() != 0 else "",
+            download_payload_rate=int(st.download_payload_rate),
+            upload_payload_rate=int(st.upload_payload_rate),
         )
 
     def _resolve_file_index(self, ti: lt.torrent_info, file_path: str) -> int:
@@ -973,15 +998,17 @@ class LibtorrentEngine:
                 _ti_to_torrent_bytes(ti, [t["url"] for t in h.trackers()]),
             )
         elif isinstance(alert, (lt.save_resume_data_alert, lt.save_resume_data_failed_alert)):
-            ok = isinstance(alert, lt.save_resume_data_alert)
-            self._pop_settle(
-                self._resume_w,
-                _ih_key(h.info_hashes()),
-                bytes(lt.write_resume_data_buf(alert.params))
-                if ok
-                else OSError(alert.error.message()),
-                err=not ok,
-            )
+            k_res = _ih_key(h.info_hashes())
+            if isinstance(alert, lt.save_resume_data_alert):
+                try:
+                    val: Any = _compact_resume(alert.params)
+                    err = False
+                except Exception as exc:
+                    val = OSError(f"resume serialization failed: {type(exc).__name__}")
+                    err = True
+            else:
+                val, err = OSError(alert.error.message()), True
+            self._pop_settle(self._resume_w, k_res, val, err=err)
         elif isinstance(alert, (lt.torrent_finished_alert, lt.torrent_checked_alert)):
             k_done = _ih_key(h.info_hashes())
             if not self._is_current_handle(k_done, h):
@@ -1026,7 +1053,7 @@ def merge_resume_priorities(
 
 
 def resume_file_priorities(resume_data: bytes | None) -> list[int] | None:
-    return list(lt.read_resume_data(resume_data).file_priorities) if resume_data else None
+    return list(read_resume(resume_data).file_priorities) if resume_data else None
 
 
 def manifest_file_priorities(
@@ -1044,7 +1071,7 @@ def manifest_file_priorities(
     for mf in body.get("files") or []:
         rel = mf.get("path")
         if isinstance(rel, str):
-            safety.classify_file_role(rel)
+            classify_manifest_path(body, rel)
             if selected_files is not None and rel not in selected_files:
                 continue
             target = fmap.get(rel, rel) if is_external(entry) else rel

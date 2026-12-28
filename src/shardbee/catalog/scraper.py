@@ -525,6 +525,7 @@ class TrackerScraper:
         tracker_to_hashes: dict[str, list[bytes]] = {}
         tracker_hash_seen: dict[str, set[bytes]] = {}
         swarm_plan: list[tuple[str, str, list[bytes], list[str], int]] = []
+        model_swarm_plan: list[tuple[str, str, list[bytes], list[str], int]] = []
 
         for sw in swarms:
             btih = sw["btih"]
@@ -562,7 +563,10 @@ class TrackerScraper:
                         unscraped_external += 1
 
             total_trackers = len(active_urls) + unscraped_external
-            swarm_plan.append((btih, btmh, ihs, active_urls, total_trackers))
+            plan_entry = (btih, btmh, ihs, active_urls, total_trackers)
+            swarm_plan.append(plan_entry)
+            if sw.get("has_model", True):
+                model_swarm_plan.append(plan_entry)
             for u in active_urls:
                 h_seen = tracker_hash_seen.setdefault(u, set())
                 h_list = tracker_to_hashes.setdefault(u, [])
@@ -678,7 +682,7 @@ class TrackerScraper:
         if self.metrics is not None and self.internal_trackers and self.metrics.ready():
             try:
                 await asyncio.wait_for(
-                    self._scrape_internal_trackers(swarm_plan, now),
+                    self._scrape_internal_trackers(model_swarm_plan, now),
                     timeout=INTERNAL_SCRAPE_PASS_TIMEOUT_S,
                 )
             except TimeoutError:

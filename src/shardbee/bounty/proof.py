@@ -19,7 +19,7 @@ from shardbee.bounty.events import (
     verify_response,
 )
 from shardbee.constants import BOUNTY_DEFAULT_K
-from shardbee.manifest import is_external, primary_torrent_entry
+from shardbee.manifest import classify_manifest_path, is_external, primary_torrent_entry
 from shardbee.nostr.event import Event
 from shardbee.nostr.keys import KeyPair
 from shardbee.torrent.profile import (
@@ -66,7 +66,7 @@ def resolve_regular_file(
     ):
         raise PadChallengeError(f"pad file challenge rejected: {rel_path!r}")
     try:
-        safety.classify_file_role(rel_path)
+        classify_manifest_path(manifest_body, rel_path)
     except safety.SafetyError as exc:
         raise ProofError(f"unsafe file_path rejected: {exc}") from exc
     if (
@@ -277,7 +277,7 @@ def verify_full_safe_coverage(
         rel, exp_sz, exp_sha = mf["path"], int(mf["size"]), mf["sha256"]
         tor_path = fmap.get(rel, rel)
         try:
-            safety.classify_file_role(rel)
+            classify_manifest_path(manifest_body, rel)
             fp = _locate_local_file(root_p, meta.name, tor_path, allow_symlinks=allow_symlinks)
         except safety.SafetyError as exc:
             raise ProofError(f"unsafe manifest path {rel!r}: {exc}", code="missing_data") from exc
@@ -310,6 +310,39 @@ def verify_full_safe_coverage(
         inventory.clear()
         inventory.update(out)
     return out
+
+
+def inventory_is_current(
+    data_dir: Path | str,
+    meta: TorrentMeta,
+    manifest_body: dict[str, Any],
+    inventory: VerifiedInventory,
+    *,
+    allow_symlinks: bool = True,
+) -> bool:
+    """Stat-only check whether every safe manifest file matches inventory without reading bytes."""
+    files = manifest_body.get("files") or []
+    if not files:
+        return False
+    fmap, root_p = _file_map(manifest_body), Path(data_dir)
+    for mf in files:
+        rel = mf.get("path")
+        if not isinstance(rel, str) or rel not in inventory:
+            return False
+        try:
+            exp_sz = int(mf["size"])
+            tor_path = fmap.get(rel, rel)
+            classify_manifest_path(manifest_body, rel)
+            fp = _locate_local_file(root_p, meta.name, tor_path, allow_symlinks=allow_symlinks)
+            tf = meta.file_by_path(tor_path)
+            if fp is None or tf is None or tf.is_pad or tf.length != exp_sz:
+                return False
+            sig = file_stat_sig(fp)
+        except (OSError, safety.SafetyError, ProofError, KeyError, TypeError, ValueError):
+            return False
+        if sig[3] != exp_sz or inventory.get(rel) != sig:
+            return False
+    return True
 
 
 def answer_challenge(

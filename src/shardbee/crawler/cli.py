@@ -29,6 +29,8 @@ from shardbee.constants import (
     DEFAULT_CRAWLER_STATE_DIR,
     DEFAULT_HF_DAILY_BUDGET,
     DEFAULT_HF_ENDPOINT,
+    DEFAULT_HF_MAX_DATASET_BYTES,
+    DEFAULT_HF_MAX_DATASET_SIZE,
     DEFAULT_HF_MAX_MODEL_SIZE,
     DEFAULT_HF_MIN_DOWNLOADS,
     DEFAULT_HF_ONDEMAND_MAX_MODEL_SIZE,
@@ -83,6 +85,7 @@ from shardbee.curator import (
     resolve_review_decisions,
     resolve_review_decisions_by_btih,
 )
+from shardbee.dataset_policy import is_dataset_repo, release_eligible
 from shardbee.licenses import normalize_license
 from shardbee.nostr.event import Event, select_winning_event
 from shardbee.nostr.keys import decode_nip19
@@ -164,6 +167,7 @@ class CrawlerConfig:
     hf_min_downloads: int = DEFAULT_HF_MIN_DOWNLOADS
     hf_max_model_bytes: int = parse_byte_size(DEFAULT_HF_MAX_MODEL_SIZE)
     hf_ondemand_max_model_bytes: int = parse_byte_size(DEFAULT_HF_ONDEMAND_MAX_MODEL_SIZE)
+    hf_max_dataset_bytes: int = DEFAULT_HF_MAX_DATASET_BYTES
     hf_rate_bps: int = parse_byte_size(DEFAULT_HF_RATE)
     hf_daily_budget_bytes: int = parse_byte_size(DEFAULT_HF_DAILY_BUDGET)
     hf_max_trending_per_cycle: int = 2
@@ -425,11 +429,21 @@ class CrawlerRunner:
             return True
 
         # 1. Apply remote review decisions targeting this crawler pubkey (D1/D2).
+        # Ignore dataset decisions; they are for catalog visibility, not crawler review queue.
+        model_review_docs = {
+            cur_pk: {
+                **doc,
+                "decisions": [
+                    d for d in (doc.get("decisions") or ()) if not is_dataset_repo(d.get("repo"))
+                ],
+            }
+            for cur_pk, doc in review_docs.items()
+        }
         by_btih = resolve_review_decisions_by_btih(
-            self.config.curators, review_docs, crawler_pubkey=self.keypair.pubkey_hex
+            self.config.curators, model_review_docs, crawler_pubkey=self.keypair.pubkey_hex
         )
         by_pair = resolve_review_decisions(
-            self.config.curators, review_docs, crawler_pubkey=self.keypair.pubkey_hex
+            self.config.curators, model_review_docs, crawler_pubkey=self.keypair.pubkey_hex
         )
         for btih, dec_list in by_btih.items():
             newest_dec = dec_list[0]
@@ -609,14 +623,19 @@ class CrawlerRunner:
             existing_job = self.state.get_hf_job(job_id)
             if existing_job is not None:
                 continue
-            max_b = self.config.hf_ondemand_max_model_bytes
+            req_repo = str(req["repo"])
+            max_b = (
+                min(self.config.hf_max_dataset_bytes, DEFAULT_HF_MAX_DATASET_BYTES)
+                if is_dataset_repo(req_repo)
+                else self.config.hf_ondemand_max_model_bytes
+            )
             if req.get("max_size_gb"):
                 max_b = min(int(req["max_size_gb"]) * 1000**3, max_b)
             self.state.upsert_hf_job(
                 job_id=job_id,
                 request_id=str(req["request_id"]),
                 curator=str(req["curator"]),
-                repo=str(req["repo"]),
+                repo=req_repo,
                 revision=str(req["revision"]),
                 is_ondemand=True,
                 max_size_bytes=max_b,
@@ -636,10 +655,15 @@ class CrawlerRunner:
         is_ondemand = bool(job.get("is_ondemand"))
         req_id = str(job.get("request_id") or "")
         curator_pk = str(job.get("curator") or "")
+        is_ds = is_dataset_repo(repo)
         ceiling = (
-            self.config.hf_ondemand_max_model_bytes
-            if is_ondemand
-            else self.config.hf_max_model_bytes
+            min(self.config.hf_max_dataset_bytes, DEFAULT_HF_MAX_DATASET_BYTES)
+            if is_ds
+            else (
+                self.config.hf_ondemand_max_model_bytes
+                if is_ondemand
+                else self.config.hf_max_model_bytes
+            )
         )
         req_cap = int(job.get("max_size_bytes") or 0)
         eff_max_bytes = min(req_cap, ceiling) if req_cap > 0 else ceiling
@@ -650,6 +674,7 @@ class CrawlerRunner:
                 inspect_hf_repo,
                 repo,
                 revision=revision,
+                repo_type="dataset" if is_ds else "model",
                 hf_endpoint=self.config.hf_endpoint,
                 max_model_bytes=eff_max_bytes,
                 allow_loopback=self.config.allow_loopback,
@@ -687,6 +712,26 @@ class CrawlerRunner:
         # If an ordinary `main` import hits a previously pinned commit whose refs.main is stale, update refs without re-streaming (Round 2 Item 5)!
         existing_rel = self.state.get_hf_release(plan.repo, plan.commit)
         if existing_rel is not None:
+            ex_m_ev = Event.from_dict(json.loads(str(existing_rel["manifest_event_json"])))
+            if not release_eligible(
+                json.loads(ex_m_ev.content),
+                ex_m_ev.pubkey,
+                trusted_crawlers=(self.keypair.pubkey_hex,),
+            )[0]:
+                self.state.upsert_hf_job(
+                    job_id=job_id,
+                    request_id=req_id,
+                    curator=curator_pk,
+                    repo=plan.repo,
+                    revision=revision,
+                    commit_sha=plan.commit,
+                    is_ondemand=is_ondemand,
+                    max_size_bytes=eff_max_bytes,
+                    state="skipped",
+                    reason="contested_license",
+                    now=float(self._clock()),
+                )
+                return {"job_id": job_id, "state": "skipped", "reason": "contested_license"}
             m_id = str(existing_rel["manifest_event_id"])
             r_id = str(existing_rel.get("refs_event_id") or "")
             if self.publisher._primary_relay_acked(m_id, r_id):
@@ -1572,6 +1617,11 @@ def _cmd_run(args: argparse.Namespace) -> int:
     shared_state = _resolve_shared_state(args)
     require_existing_key = shared_state or bool(getattr(args, "require_existing_key", False))
 
+    hf_max_dataset_bytes = parse_byte_size(args.hf_max_dataset_size)
+    if hf_max_dataset_bytes > DEFAULT_HF_MAX_DATASET_BYTES:
+        print("error: --hf-max-dataset-size can't be more than 500GB", file=sys.stderr)
+        return 1
+
     cfg = CrawlerConfig(
         state_dir=Path(args.state_dir),
         relays=relays,
@@ -1599,6 +1649,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         hf_min_downloads=int(args.hf_min_downloads),
         hf_max_model_bytes=parse_byte_size(args.hf_max_model_size),
         hf_ondemand_max_model_bytes=parse_byte_size(args.hf_ondemand_max_model_size),
+        hf_max_dataset_bytes=hf_max_dataset_bytes,
         hf_rate_bps=parse_byte_size(args.hf_rate, allow_zero=True),
         hf_daily_budget_bytes=parse_byte_size(args.hf_daily_budget),
         hf_max_trending_per_cycle=int(args.hf_max_trending_per_cycle),
@@ -1818,6 +1869,7 @@ def build_crawler_parser() -> argparse.ArgumentParser:
     prun.add_argument("--hf-min-downloads", type=int, default=DEFAULT_HF_MIN_DOWNLOADS)
     prun.add_argument("--hf-max-model-size", default=DEFAULT_HF_MAX_MODEL_SIZE)
     prun.add_argument("--hf-ondemand-max-model-size", default=DEFAULT_HF_ONDEMAND_MAX_MODEL_SIZE)
+    prun.add_argument("--hf-max-dataset-size", default=DEFAULT_HF_MAX_DATASET_SIZE)
     prun.add_argument("--hf-rate", default=DEFAULT_HF_RATE)
     prun.add_argument("--hf-daily-budget", default=DEFAULT_HF_DAILY_BUDGET)
     prun.add_argument("--hf-max-trending-per-cycle", type=int, default=2)

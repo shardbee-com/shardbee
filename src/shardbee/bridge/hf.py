@@ -18,7 +18,7 @@ from typing import Any
 from urllib.parse import quote
 
 from shardbee import safety
-from shardbee.bridge.licence import check_hf_license
+from shardbee.bridge.licence import LicenseError, check_hf_dataset_license, check_hf_license
 from shardbee.bridge.openface import (
     OpenFaceClient,
     OpenFaceError,
@@ -39,7 +39,10 @@ from shardbee.bridge.verify import (
 )
 from shardbee.constants import (
     APP_NAME,
+    DATASET_MANIFEST_SCHEMA,
+    DATASET_REPO_PREFIX,
     DEFAULT_HF_ENDPOINT,
+    DEFAULT_HF_MAX_DATASET_BYTES,
     HF_SINGLE_FILE_WARN_BYTES,
     MANIFEST_MAX_EVENT_BYTES,
     MANIFEST_SCHEMA,
@@ -50,13 +53,20 @@ from shardbee.constants import (
     get_paths,
 )
 from shardbee.daemon import Daemon
+from shardbee.dataset_policy import is_ours
 from shardbee.manifest import (
+    DatasetPolicyError,
     PinConflictError,
     build_manifest_event,
     build_nip35_event,
     build_refs_event,
+    extract_hf_size_category,
+    fit_dataset_manifest_event,
     make_torrent_file_entry,
+    parse_hf_dataset_siblings,
+    plan_dataset_event_budget,
     primary_torrent_entry,
+    select_dataset_files,
     serialized_event_bytes,
     verify_manifest_event,
 )
@@ -111,9 +121,17 @@ MAX_HF_META_SIBLINGS = 20_000
 
 
 def _fetch_hf_meta(
-    hf_base: str, repo: str, rev: str, *, hf_token: str | None, timeout: float, allow_loopback: bool
+    hf_base: str,
+    repo: str,
+    rev: str,
+    *,
+    repo_type: str = "model",
+    hf_token: str | None,
+    timeout: float,
+    allow_loopback: bool,
 ) -> dict[str, Any]:
-    url = f"{hf_base.rstrip('/')}/api/models/{repo}/revision/{quote(rev, safe='')}?blobs=true"
+    api_seg = "datasets" if repo_type == "dataset" else "models"
+    url = f"{hf_base.rstrip('/')}/api/{api_seg}/{repo}/revision/{quote(rev, safe='')}?blobs=true"
     raw = read_http_safe(
         url,
         header_factory=_hf_hdrs(hf_base, hf_token),
@@ -140,6 +158,7 @@ def _download_hf_file(
     rel: str,
     dest: Path,
     *,
+    repo_type: str = "model",
     exp_sha256: str | None,
     exp_blob_sha1: str | None,
     hf_token: str | None,
@@ -147,7 +166,8 @@ def _download_hf_file(
     allow_loopback: bool,
 ) -> tuple[int, str]:
     enc = "/".join(quote(s, safe="") for s in rel.split("/"))
-    url = f"{hf_base.rstrip('/')}/{repo}/resolve/{commit}/{enc}"
+    prefix = "datasets/" if repo_type == "dataset" else ""
+    url = f"{hf_base.rstrip('/')}/{prefix}{repo}/resolve/{commit}/{enc}"
     dest.parent.mkdir(parents=True, exist_ok=True)
     h256, total = hashlib.sha256(), 0
     with open_http_safe(
@@ -188,7 +208,7 @@ class ImportResult:
     btmh: str
     manifest_event: Event
     refs_event: Event | None
-    nip35_event: Event
+    nip35_event: Event | None
     torrent_bytes: bytes
     file_map: dict[str, str]
     skipped_unsafe: tuple[str, ...]
@@ -383,91 +403,141 @@ async def import_hf(
     stage_into_daemon: bool = True,
     notify_daemon: bool = True,
     created_at: int | None = None,
+    dataset: bool = False,
+    trusted_crawlers: Iterable[str] = (),
 ) -> ImportResult:
-    """Import an HF model revision: pin commit -> access gate -> existing pin / PF / OF / own -> sign."""
+    """Import an HF model or dataset revision: pin commit -> access gate -> reuse or own -> sign."""
     if prefer not in (None, "pf", "of"):
         raise ValueError(f"invalid prefer value {prefer!r}; expected 'pf' or 'of'")
+    if dataset and prefer is not None:
+        raise ValueError("--prefer cannot be used with --dataset")
     if prefer == "pf" and not pf_base:
         raise PirateFaceError("--prefer pf requires a Pirate Face API URL")
     if prefer == "of" and not of_base:
         raise OpenFaceError("--prefer of requires an OpenFace API URL")
 
+    raw_spec = spec.strip()
+    if not dataset and raw_spec.startswith(DATASET_REPO_PREFIX):
+        raise ValueError(
+            'model names can\'t start with "datasets/"; use --dataset to publish a dataset'
+        )
+    if dataset and raw_spec.startswith(DATASET_REPO_PREFIX):
+        raw_spec = raw_spec[len(DATASET_REPO_PREFIX) :]
+
     p = paths or (daemon.paths if daemon is not None else get_paths())
     p.ensure_dirs()
     kp = keypair or load_keypair(p)
-    hf_repo, rev_in = parse_hf_spec(spec)
+    hf_repo, rev_in = parse_hf_spec(raw_spec)
+    manifest_repo = f"{DATASET_REPO_PREFIX}{hf_repo}" if dataset else hf_repo
+    repo_type = "dataset" if dataset else "model"
+    eff_hf_token = None if dataset else hf_token
 
     meta = await asyncio.to_thread(
         _fetch_hf_meta,
         hf_base,
         hf_repo,
         rev_in,
-        hf_token=hf_token,
+        repo_type=repo_type,
+        hf_token=eff_hf_token,
         timeout=timeout,
         allow_loopback=allow_loopback,
     )
-    commit, license_spdx = meta["sha"], check_hf_license(meta)
-
-    safe_sibs, skipped_unsafe, warnings = [], [], []
+    commit = meta["sha"]
+    ds_sel = None
+    ds_size_cat: str | None = None
+    safe_sibs: list[dict[str, Any]] = []
+    skipped_unsafe: list[str] = []
+    warnings: list[str] = []
     sib_sizes: dict[str, int] = {}
-    for s in meta.get("siblings") or []:
-        rf = s.get("rfilename")
-        if not isinstance(rf, str) or any(seg.startswith(".") for seg in rf.split("/")):
-            continue
-        try:
-            safety.classify_file_role(rf)
-        except safety.SafetyError:
-            skipped_unsafe.append(rf)
-            continue
-        lfs = s.get("lfs") if isinstance(s.get("lfs"), dict) else None
-        raw_size = lfs.get("size") if lfs is not None else None
-        if raw_size is None:
-            raw_size = s.get("size")
-        size_int = (
-            raw_size
-            if isinstance(raw_size, int) and not isinstance(raw_size, bool) and raw_size >= 0
-            else None
+    if dataset:
+        license_spdx, is_open_lic = check_hf_dataset_license(meta, repo=manifest_repo)
+        if not is_open_lic and is_ours(kp.pubkey_hex, trusted_crawlers=trusted_crawlers):
+            raise LicenseError(
+                f"{manifest_repo} has a license that isn't on ShardBee's open list ({license_spdx}); "
+                "only an independent publisher can publish it"
+            )
+        all_entries, sib_by_path = parse_hf_dataset_siblings(manifest_repo, meta.get("siblings"))
+        ds_sel = select_dataset_files(
+            manifest_repo, all_entries, max_bytes=DEFAULT_HF_MAX_DATASET_BYTES
         )
-        if (
-            rf.lower().endswith(".npz")
-            and size_int is not None
-            and (size_int == 0 or size_int > safety.MAX_NPZ_BYTES)
-        ):
-            skipped_unsafe.append(rf)
-            continue
-        if size_int is not None:
-            sib_sizes[rf] = size_int
-        safe_sibs.append(s)
-    if not safe_sibs:
-        raise ValueError(f"{hf_repo}@{commit}: no safe allow-listed files to import")
-    safe_sibs.sort(key=lambda s: torrent_order(s["rfilename"].split("/")))
-    capped_sibs = []
-    npz_count = 0
-    for s in safe_sibs:
-        rf = s["rfilename"]
-        if rf.lower().endswith(".npz"):
-            npz_count += 1
-            if npz_count > MAX_HF_NPZ_FILES:
+        ds_size_cat = extract_hf_size_category(meta)
+        plan_dataset_event_budget(
+            manifest_repo,
+            ds_sel.selected,
+            license_spdx=license_spdx,
+            skipped_files=ds_sel.skipped_files,
+            skipped_bytes=ds_sel.skipped_bytes,
+            size_category=ds_size_cat,
+            upstream_repo=hf_repo,
+            revision=commit,
+            trackers=[t for t in dict.fromkeys(trackers) if not is_openface_url(t)],
+        )
+        for rf, sz, _ in ds_sel.selected:
+            sib_sizes[rf] = sz
+            safe_sibs.append(sib_by_path[rf])
+        existing = _load_existing_pin(
+            p, kp.pubkey_hex, manifest_repo, commit, daemon=daemon, store=store
+        )
+    else:
+        license_spdx = check_hf_license(meta)
+        for s in meta.get("siblings") or []:
+            rf = s.get("rfilename")
+            if not isinstance(rf, str) or any(seg.startswith(".") for seg in rf.split("/")):
+                continue
+            try:
+                safety.classify_file_role(rf)
+            except safety.SafetyError:
                 skipped_unsafe.append(rf)
                 continue
-        capped_sibs.append(s)
-    safe_sibs = capped_sibs
-
-    existing = _load_existing_pin(p, kp.pubkey_hex, hf_repo, commit, daemon=daemon, store=store)
-    if existing is not None and isinstance(existing[1], dict):
-        pinned_paths = {
-            str(f["path"])
-            for f in (existing[1].get("files") or ())
-            if isinstance(f, dict) and isinstance(f.get("path"), str)
-        }
-        kept_for_pin = []
+            lfs = s.get("lfs") if isinstance(s.get("lfs"), dict) else None
+            raw_size = lfs.get("size") if lfs is not None else None
+            if raw_size is None:
+                raw_size = s.get("size")
+            size_int = (
+                raw_size
+                if isinstance(raw_size, int) and not isinstance(raw_size, bool) and raw_size >= 0
+                else None
+            )
+            if (
+                rf.lower().endswith(".npz")
+                and size_int is not None
+                and (size_int == 0 or size_int > safety.MAX_NPZ_BYTES)
+            ):
+                skipped_unsafe.append(rf)
+                continue
+            if size_int is not None:
+                sib_sizes[rf] = size_int
+            safe_sibs.append(s)
+        if not safe_sibs:
+            raise ValueError(f"{hf_repo}@{commit}: no safe allow-listed files to import")
+        safe_sibs.sort(key=lambda s: torrent_order(s["rfilename"].split("/")))
+        capped_sibs = []
+        npz_count = 0
         for s in safe_sibs:
             rf = s["rfilename"]
-            if rf.lower().endswith((".npz", ".basalt")) and rf not in pinned_paths:
-                skipped_unsafe.append(rf)
-                continue
-            kept_for_pin.append(s)
-        safe_sibs = kept_for_pin
+            if rf.lower().endswith(".npz"):
+                npz_count += 1
+                if npz_count > MAX_HF_NPZ_FILES:
+                    skipped_unsafe.append(rf)
+                    continue
+            capped_sibs.append(s)
+        safe_sibs = capped_sibs
+
+        existing = _load_existing_pin(p, kp.pubkey_hex, hf_repo, commit, daemon=daemon, store=store)
+        if existing is not None and isinstance(existing[1], dict):
+            pinned_paths = {
+                str(f["path"])
+                for f in (existing[1].get("files") or ())
+                if isinstance(f, dict) and isinstance(f.get("path"), str)
+            }
+            kept_for_pin = []
+            for s in safe_sibs:
+                rf = s["rfilename"]
+                if rf.lower().endswith((".npz", ".basalt", ".st")) and rf not in pinned_paths:
+                    skipped_unsafe.append(rf)
+                    continue
+                kept_for_pin.append(s)
+            safe_sibs = kept_for_pin
 
     if not safe_sibs:
         raise ValueError(f"{hf_repo}@{commit}: no safe allow-listed files to import")
@@ -498,13 +568,22 @@ async def import_hf(
                 commit,
                 rel,
                 stage_tmp / rel,
+                repo_type=repo_type,
                 exp_sha256=exp_sha,
                 exp_blob_sha1=s.get("blobId") if isinstance(s.get("blobId"), str) else None,
-                hf_token=hf_token,
+                hf_token=eff_hf_token,
                 timeout=timeout,
                 allow_loopback=allow_loopback,
             )
-            if rel.lower().endswith(".npz"):
+            if dataset:
+                try:
+                    role = safety.validate_file_on_disk(stage_tmp, rel, asset_type="dataset")
+                except safety.SafetyError as exc:
+                    raise DatasetPolicyError(
+                        "invalid_dataset_file",
+                        f"{manifest_repo}/{rel} doesn't match its file type: {exc}",
+                    ) from exc
+            elif rel.lower().endswith(".npz"):
                 try:
                     role = safety.validate_file_on_disk(stage_tmp, rel)
                 except safety.SafetyError:
@@ -620,7 +699,7 @@ async def import_hf(
             )
 
         # 2. Pirate Face (default order before OF, or forced via --prefer pf).
-        if selected is None and prefer in (None, "pf") and pf_base:
+        if not dataset and selected is None and prefer in (None, "pf") and pf_base:
             vpf = await asyncio.to_thread(
                 _find_verified_pf,
                 PirateFaceClient(pf_base, timeout=timeout, allow_loopback=allow_loopback),
@@ -648,7 +727,7 @@ async def import_hf(
                 )
 
         # 3. OpenFace (after PF in default order, or forced via --prefer of).
-        if selected is None and prefer in (None, "of") and of_base:
+        if not dataset and selected is None and prefer in (None, "of") and of_base:
             of_client = OpenFaceClient(
                 of_base,
                 timeout=timeout,
@@ -745,9 +824,24 @@ async def import_hf(
                 body_ext["summary"] = extracted_summary
                 auto_summary_added = True
 
+        t_entry: dict[str, Any] = {
+            "btih": btih,
+            "btmh": btmh,
+            "profile": profile,
+            "role": role,
+        }
+        if not dataset:
+            t_entry["file_map"] = file_map
+        hf_origin_obj: dict[str, Any] = {
+            "repo": origin_repo,
+            "commit": commit,
+            "upstream_digest_alg": "sha256" if has_lfs else "git-sha1",
+        }
+        if dataset:
+            hf_origin_obj["repo_type"] = "dataset"
         body: dict[str, Any] = {
-            "schema": MANIFEST_SCHEMA,
-            "repo": hf_repo,
+            "schema": DATASET_MANIFEST_SCHEMA if dataset else MANIFEST_SCHEMA,
+            "repo": manifest_repo,
             "revision": commit,
             "files": [
                 {
@@ -763,42 +857,45 @@ async def import_hf(
                 }
                 for r in rel_paths
             ],
-            "torrents": [
-                {
-                    "btih": btih,
-                    "btmh": btmh,
-                    "profile": profile,
-                    "role": role,
-                    "file_map": file_map,
-                }
-            ],
+            "torrents": [t_entry],
             "torrent_file": make_torrent_file_entry(torrent_bytes),
             "web_seeds": [],
             "trackers": eff_trackers,
             "license": license_spdx,
-            "hf_origin": {
-                "repo": origin_repo,
-                "commit": commit,
-                "upstream_digest_alg": "sha256" if has_lfs else "git-sha1",
-            },
+            "hf_origin": hf_origin_obj,
             "ext": body_ext,
         }
+        if dataset and ds_sel is not None:
+            ds_obj: dict[str, Any] = {
+                "skipped": {"files": ds_sel.skipped_files, "bytes": ds_sel.skipped_bytes}
+            }
+            if ds_size_cat:
+                ds_obj["size_category"] = ds_size_cat
+            body["dataset"] = ds_obj
         enforce_plen_eff = enforce_profile_plen and plen is None
-        manifest_ev = build_manifest_event(kp, body, created_at=created_at)
-        if auto_summary_added and serialized_event_bytes(manifest_ev) > MANIFEST_MAX_EVENT_BYTES:
-            body["ext"].pop("summary", None)
+        if dataset:
+            manifest_ev = fit_dataset_manifest_event(
+                kp, body, created_at=created_at, drop_auto_summary=auto_summary_added
+            )
+        else:
             manifest_ev = build_manifest_event(kp, body, created_at=created_at)
+            if (
+                auto_summary_added
+                and serialized_event_bytes(manifest_ev) > MANIFEST_MAX_EVENT_BYTES
+            ):
+                body["ext"].pop("summary", None)
+                manifest_ev = build_manifest_event(kp, body, created_at=created_at)
         verify_manifest_event(
             manifest_ev, torrent_bytes=torrent_bytes, enforce_profile_plen=enforce_plen_eff
         )
         # Verify no conflicting revision pin exists before moving staged files into torrents_dir.
         with open_store(p.db_path, daemon=daemon, store=store) as chk_store:
-            pin_now = chk_store.get_revision_pin_info(kp.pubkey_hex, hf_repo, commit)
+            pin_now = chk_store.get_revision_pin_info(kp.pubkey_hex, manifest_repo, commit)
             if pin_now is not None and (pin_now[0] != btmh or not pin_now[1]):
                 raise PinConflictError(
-                    f"{hf_repo}@{commit} is already pinned to {pin_now[0]} (cannot stage {btmh})"
+                    f"{manifest_repo}@{commit} is already pinned to {pin_now[0]} (cannot stage {btmh})"
                 )
-            existing_rt = chk_store.get_refs_and_tags(kp.pubkey_hex, hf_repo)
+            existing_rt = chk_store.get_refs_and_tags(kp.pubkey_hex, manifest_repo)
 
         existing_refs, existing_tags = (
             (dict(existing_rt[0]), dict(existing_rt[1])) if existing_rt else ({}, {})
@@ -815,7 +912,8 @@ async def import_hf(
                         hf_base,
                         hf_repo,
                         "main",
-                        hf_token=hf_token,
+                        repo_type=repo_type,
+                        hf_token=eff_hf_token,
                         timeout=timeout,
                         allow_loopback=allow_loopback,
                     )
@@ -826,22 +924,24 @@ async def import_hf(
                 existing_refs["main"] = commit
                 refs_ev = build_refs_event(
                     kp,
-                    hf_repo,
+                    manifest_repo,
                     existing_refs,
                     tags_map=existing_tags or None,
                     created_at=created_at,
+                    asset_type=repo_type,
                 )
         else:
             ref_key = "main" if rev_in == "main" else rev_in
             existing_refs[ref_key] = commit
             refs_ev = build_refs_event(
                 kp,
-                hf_repo,
+                manifest_repo,
                 existing_refs,
                 tags_map=existing_tags or None,
                 created_at=created_at,
+                asset_type=repo_type,
             )
-        nip35_ev = build_nip35_event(kp, body, created_at=created_at)
+        nip35_ev = None if dataset else build_nip35_event(kp, body, created_at=created_at)
 
         seed_root: Path | None = None
         if stage_into_daemon:
@@ -854,7 +954,7 @@ async def import_hf(
         relay_results = await persist_and_seed_release(
             paths=p,
             pubkey=kp.pubkey_hex,
-            repo=hf_repo,
+            repo=manifest_repo,
             body=body,
             torrent_bytes=torrent_bytes,
             manifest_ev=manifest_ev,
@@ -868,10 +968,10 @@ async def import_hf(
             enforce_profile_plen=enforce_plen_eff,
             allow_loopback=allow_loopback,
             notify_daemon=notify_daemon,
-            bind_local_alias=hf_repo,
+            bind_local_alias=None if dataset else hf_repo,
         )
         return ImportResult(
-            hf_repo,
+            manifest_repo,
             commit,
             license_spdx,
             role,

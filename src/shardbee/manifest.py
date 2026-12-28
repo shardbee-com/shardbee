@@ -6,6 +6,8 @@ import base64
 import hashlib
 import json
 import re
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +16,10 @@ from shardbee.constants import (
     BUNDLE_DIRNAME,
     BUNDLE_MANIFEST_FILE,
     BUNDLE_TORRENT_FILE,
+    DATASET_MANIFEST_SCHEMA,
+    DATASET_REFS_SCHEMA,
+    DATASET_REPO_PREFIX,
+    DEFAULT_HF_MAX_DATASET_BYTES,
     INLINE_TORRENT_MAX_BYTES,
     KIND_MANIFEST,
     KIND_NIP35_TORRENT,
@@ -32,6 +38,7 @@ from shardbee.constants import (
 from shardbee.licenses import normalize_license
 from shardbee.nostr.event import Event, get_d_tag, sign_event, verify_event
 from shardbee.nostr.keys import KeyPair
+from shardbee.summaries import SUMMARY_MAX_CHARS
 from shardbee.torrent.of_canonical import check_of_layout
 from shardbee.torrent.profile import (
     BuiltTorrent,
@@ -67,7 +74,33 @@ REVISION_ALLOWLIST_BY_SCHEMA: dict[str, tuple[str, ...]] = {
         "hf_origin",
         "ext",
     ),
+    DATASET_MANIFEST_SCHEMA: (
+        "schema",
+        "repo",
+        "parent_revision",
+        "files",
+        "license",
+        "hf_origin",
+        "dataset",
+        "ext",
+    ),
 }
+DATASET_SIZE_CATEGORIES: frozenset[str] = frozenset(
+    {
+        "n<1K",
+        "1K<n<10K",
+        "10K<n<100K",
+        "100K<n<1M",
+        "1M<n<10M",
+        "10M<n<100M",
+        "100M<n<1B",
+        "1B<n<10B",
+        "10B<n<100B",
+        "100B<n<1T",
+        "n>1T",
+    }
+)
+MAX_DATASET_SKIPPED_FILES = 20_000
 
 
 class ManifestError(ValueError):
@@ -82,9 +115,320 @@ class UnsupportedReleaseKindError(ManifestError):
     """Raised when a hybrid-only operation (pull, HF proxy, bounty) is invoked on an ext-btv1-1 release."""
 
 
+class DatasetPolicyError(ManifestError):
+    """Raised when a dataset fails size, file-policy, coverage, validation, or event-size gates."""
+
+    def __init__(self, reason: str, message: str = "") -> None:
+        super().__init__(message or reason)
+        self.reason = reason
+
+
+@dataclass(frozen=True)
+class DatasetFileSelection:
+    selected: tuple[tuple[str, int, str], ...]
+    included_bytes: int
+    skipped_files: int
+    skipped_bytes: int
+    total_all_bytes: int
+
+
+def select_dataset_files(
+    repo: str, entries: Sequence[tuple[str, int]], *, max_bytes: int = DEFAULT_HF_MAX_DATASET_BYTES
+) -> DatasetFileSelection:
+    """Shared dataset file selector for crawler, local HF import, and native publish."""
+    cap = (
+        min(int(max_bytes), DEFAULT_HF_MAX_DATASET_BYTES)
+        if max_bytes > 0
+        else DEFAULT_HF_MAX_DATASET_BYTES
+    )
+    total_all = sum(int(sz) for _, sz in entries)
+    if total_all > cap:
+        raise DatasetPolicyError(
+            "exceeds_max_dataset_size",
+            f"{repo} total size {total_all} exceeds the {cap}-byte dataset cap",
+        )
+    selected: list[tuple[str, int, str]] = []
+    seen: set[str] = set()
+    sk_files = sk_bytes = 0
+    for path, raw_sz in entries:
+        sz = int(raw_sz)
+        if safety.is_hidden_path(path) or path in seen:
+            continue
+        seen.add(path)
+        try:
+            role = (
+                None if _contains_openface_text(path) else safety.classify_dataset_file_role(path)
+            )
+        except safety.SafetyError:
+            role = None
+        max_sz = safety.dataset_file_max_bytes(path, role) if role is not None else None
+        if role is None or (role == "data" and sz == 0) or (max_sz is not None and sz > max_sz):
+            sk_files += 1
+            sk_bytes += sz
+            continue
+        selected.append((path, sz, role))
+    if sk_files > MAX_DATASET_SKIPPED_FILES:
+        raise DatasetPolicyError(
+            "too_many_files", f"{repo} has too many skipped files ({sk_files})"
+        )
+    if not any(r == "data" for _, _, r in selected):
+        raise DatasetPolicyError("unsupported_files", f"{repo} has no supported data files")
+    included = sum(sz for _, sz, _ in selected)
+    non_dot = included + sk_bytes
+    if included * 10 < non_dot * 9:
+        pct = (included * 100) // non_dot
+        raise DatasetPolicyError(
+            "unsupported_files",
+            f"{repo}: supported files cover only {pct}% of its data; at least 90% is required",
+        )
+    safety.validate_path_set([p for p, _, _ in selected])
+    selected.sort(key=lambda item: torrent_order(item[0].split("/")))
+    return DatasetFileSelection(tuple(selected), included, sk_files, sk_bytes, total_all)
+
+
+def parse_hf_dataset_siblings(
+    repo: str, raw_siblings: Any
+) -> tuple[list[tuple[str, int]], dict[str, dict[str, Any]]]:
+    """Extract (rfilename, size) pairs and raw sibling lookup from an HF ?blobs=true listing."""
+    if not isinstance(raw_siblings, list) or not raw_siblings:
+        raise DatasetPolicyError("unsupported_files", f"{repo} has no supported data files")
+    all_entries: list[tuple[str, int]] = []
+    sib_by_path: dict[str, dict[str, Any]] = {}
+    for item in raw_siblings:
+        if (
+            not isinstance(item, dict)
+            or not isinstance(rfn := item.get("rfilename"), str)
+            or not rfn
+        ):
+            continue
+        lfs = item.get("lfs") if isinstance(item.get("lfs"), dict) else None
+        raw_size = lfs.get("size") if lfs is not None else None
+        if raw_size is None:
+            raw_size = item.get("size")
+        if isinstance(raw_size, bool) or not isinstance(raw_size, int) or raw_size < 0:
+            raise DatasetPolicyError(
+                "missing_file_size",
+                f"{repo}/{rfn} missing integer byte size in ?blobs=true response",
+            )
+        all_entries.append((rfn, int(raw_size)))
+        sib_by_path.setdefault(rfn, item)
+    return all_entries, sib_by_path
+
+
+def extract_hf_size_category(meta: Mapping[str, Any] | None) -> str | None:
+    """Extract canonical HF size_categories bucket when present and allowlisted."""
+    if not isinstance(meta, Mapping):
+        return None
+    for t in meta.get("tags") or () if isinstance(meta.get("tags"), list) else ():
+        if isinstance(t, str) and t.startswith("size_categories:"):
+            cand = t.split(":", 1)[1].strip()
+            if cand in DATASET_SIZE_CATEGORIES:
+                return cand
+    card = meta.get("cardData")
+    sc = card.get("size_categories") if isinstance(card, Mapping) else None
+    vals = (
+        [sc] if isinstance(sc, str) else (list(sc) if isinstance(sc, list) and len(sc) == 1 else [])
+    )
+    for v in vals:
+        if isinstance(v, str) and v.strip() in DATASET_SIZE_CATEGORIES:
+            return v.strip()
+    return None
+
+
+def estimate_dataset_event_bytes(
+    repo: str,
+    files: Sequence[tuple[str, int, str]],
+    *,
+    license_spdx: str,
+    skipped_files: int = 0,
+    skipped_bytes: int = 0,
+    size_category: str | None = None,
+    upstream_repo: str | None = None,
+    revision: str = "0" * 40,
+    parent_revision: str | None = None,
+    trackers: Sequence[str] = (),
+    web_seeds: Sequence[str] = (),
+    torrent_urls: Sequence[str] = (),
+    ext: Mapping[str, Any] | None = None,
+    include_inline_torrent: bool = True,
+    include_summary: bool = True,
+) -> int:
+    """Build a complete placeholder Kind 33003 dataset event and return its serialized UTF-8 bytes."""
+    h64, h40 = "0" * 64, "0" * 40
+    tf: dict[str, Any] = {"sha256": h64, "urls": list(torrent_urls)}
+    if include_inline_torrent:
+        tf["inline_b64"] = "A" * (((INLINE_TORRENT_MAX_BYTES + 2) // 3) * 4)
+    ext_p = dict(ext or {})
+    if include_summary and len(str(ext_p.get("summary") or "")) < SUMMARY_MAX_CHARS:
+        ext_p["summary"] = "s" * SUMMARY_MAX_CHARS
+    ds_obj: dict[str, Any] = {"skipped": {"files": int(skipped_files), "bytes": int(skipped_bytes)}}
+    if size_category:
+        ds_obj["size_category"] = size_category
+    body: dict[str, Any] = {
+        "schema": DATASET_MANIFEST_SCHEMA,
+        "repo": repo,
+        "revision": revision,
+        "files": [
+            {
+                "path": p,
+                "size": int(sz),
+                "sha256": h64,
+                "role": r,
+                **({"pieces_root": h64} if sz > 0 else {}),
+            }
+            for p, sz, r in files
+        ],
+        "torrents": [
+            {
+                "btih": h40,
+                "btmh": h64,
+                "profile": PROFILE_PF_HYBRID if upstream_repo else PROFILE_NATIVE,
+                "role": "own",
+            }
+        ],
+        "torrent_file": tf,
+        "web_seeds": list(web_seeds),
+        "trackers": list(trackers),
+        "license": license_spdx,
+        "dataset": ds_obj,
+        "ext": ext_p,
+    }
+    if parent_revision is not None:
+        body["parent_revision"] = parent_revision
+    tags = [
+        ["d", f"{repo}@{revision}"],
+        ["t", NOSTR_HUB_TAG],
+        ["t", f"repo:{repo}"],
+        ["rev", revision],
+        ["license", license_spdx],
+        ["x", h40],
+        ["i", f"btmh:{h64}"],
+    ]
+    if upstream_repo:
+        body["hf_origin"] = {
+            "repo": upstream_repo,
+            "repo_type": "dataset",
+            "commit": revision,
+            "upstream_digest_alg": "git-sha1",
+        }
+        tags.extend((["hf", upstream_repo, revision], ["t", f"hf:{upstream_repo}"]))
+    ev = {
+        "id": h64,
+        "pubkey": h64,
+        "created_at": 1_790_000_000,
+        "kind": KIND_MANIFEST,
+        "tags": tags,
+        "content": jcs_canonicalize(body),
+        "sig": "0" * 128,
+    }
+    return len(json.dumps(ev, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+
+
+def plan_dataset_event_budget(
+    repo: str, files: Sequence[tuple[str, int, str]], *, include_summary: bool = True, **kwargs: Any
+) -> tuple[bool, bool]:
+    """Pre-transfer size gate: drop inline torrent, then auto summary, else refuse with too_many_files."""
+    attempts = (
+        [(True, True), (False, True), (False, False)]
+        if include_summary
+        else [(True, False), (False, False)]
+    )
+    last_n = 0
+    for inc_inl, inc_sum in attempts:
+        last_n = estimate_dataset_event_bytes(
+            repo, files, include_inline_torrent=inc_inl, include_summary=inc_sum, **kwargs
+        )
+        if last_n <= MANIFEST_MAX_EVENT_BYTES:
+            return inc_inl, inc_sum
+    raise DatasetPolicyError(
+        "too_many_files",
+        f"{repo} has too many files: its signed listing would be {last_n} bytes, over the {MANIFEST_MAX_EVENT_BYTES}-byte limit",
+    )
+
+
+def fit_dataset_manifest_event(
+    keypair: KeyPair,
+    body: dict[str, Any],
+    *,
+    created_at: int | None = None,
+    drop_auto_summary: bool = False,
+) -> Event:
+    """Sign dataset Kind 33003, dropping inline_b64 then auto summary if over 240 KiB, else refuse."""
+    ev = build_manifest_event(keypair, body, created_at=created_at)
+    if serialized_event_bytes(ev) > MANIFEST_MAX_EVENT_BYTES and "inline_b64" in body.get(
+        "torrent_file", {}
+    ):
+        body["torrent_file"].pop("inline_b64", None)
+        ev = build_manifest_event(keypair, body, created_at=created_at)
+    if (
+        serialized_event_bytes(ev) > MANIFEST_MAX_EVENT_BYTES
+        and drop_auto_summary
+        and isinstance(body.get("ext"), dict)
+        and "summary" in body["ext"]
+    ):
+        body["ext"].pop("summary", None)
+        ev = build_manifest_event(keypair, body, created_at=created_at)
+    if (ev_n := serialized_event_bytes(ev)) > MANIFEST_MAX_EVENT_BYTES:
+        raise DatasetPolicyError(
+            "too_many_files",
+            f"{body['repo']} has too many files: its signed listing would be {ev_n} bytes, over the {MANIFEST_MAX_EVENT_BYTES}-byte limit",
+        )
+    return ev
+
+
 def is_ext_btv1_manifest(body: dict[str, Any]) -> bool:
     """Return True iff body is an external BitTorrent v1 (ext-btv1-1) manifest."""
     return isinstance(body, dict) and body.get("schema") == SCHEMA_EXT_BTV1
+
+
+def manifest_asset_type(body: Mapping[str, Any] | None) -> str:
+    """Return 'dataset' iff schema is DATASET_MANIFEST_SCHEMA, else 'model' (D1)."""
+    if isinstance(body, Mapping) and body.get("schema") == DATASET_MANIFEST_SCHEMA:
+        return "dataset"
+    return "model"
+
+
+_DS_LOAD_FMT: dict[str, tuple[str, str]] = {
+    ".parquet": ("parquet", ""),
+    ".jsonl": ("json", ""),
+    ".ndjson": ("json", ""),
+    ".json": ("json", ""),
+    ".csv": ("csv", ""),
+    ".tsv": ("csv", ', sep="\\t"'),
+    ".arrow": ("arrow", ""),
+}
+
+
+def dataset_loading_call(
+    files: Iterable[Mapping[str, Any]], folder: str | Path = "SNAPSHOT_FOLDER"
+) -> str | None:
+    """Return a load_dataset(...) call when >= 90% of data bytes share one uncollided extension."""
+    ext_bytes: dict[str, int] = {}
+    non_data_exts: set[str] = set()
+    for mf in files:
+        if isinstance(mf, Mapping):
+            ext = Path(str(mf.get("path", "")).lower()).suffix
+            if mf.get("role") == "data":
+                ext_bytes[ext] = ext_bytes.get(ext, 0) + max(0, int(mf.get("size") or 0))
+            elif ext:
+                non_data_exts.add(ext)
+    total = sum(ext_bytes.values())
+    if total <= 0:
+        return None
+    top_ext, top_b = max(ext_bytes.items(), key=lambda kv: kv[1])
+    if top_b * 10 < total * 9 or top_ext in non_data_exts or top_ext not in _DS_LOAD_FMT:
+        return None
+    fmt, extra = _DS_LOAD_FMT[top_ext]
+    return f'load_dataset("{fmt}", data_files="{folder}/**/*{top_ext}"{extra})'
+
+
+def classify_manifest_path(body: Mapping[str, Any] | None, path: str) -> str:
+    """Classify a file path according to the manifest's schema-selected asset type."""
+    if manifest_asset_type(body) == "dataset":
+        return safety.classify_dataset_file_role(path)
+    if isinstance(body, dict) and is_ext_btv1_manifest(body):
+        return safety.classify_ext_v1_file_role(path)
+    return safety.classify_file_role(path)
 
 
 def manifest_release_kind(body: dict[str, Any]) -> str:
@@ -255,6 +599,10 @@ def build_ext_v1_manifest(
     """Build, validate, and sign a Kind 33003 external BitTorrent v1 (ext-btv1-1) manifest."""
     if not isinstance(repo, str) or not repo or _contains_openface_text(repo):
         raise ManifestError(f"invalid repo for ext-btv1-1 manifest: {repo!r}")
+    if repo.startswith(DATASET_REPO_PREFIX):
+        raise ManifestError(
+            'model names can\'t start with "datasets/"; use --dataset to publish a dataset'
+        )
     safety.validate_rel_path(repo)
     norm_btih = btih.strip().lower() if isinstance(btih, str) else ""
     if not _HEX40.match(norm_btih):
@@ -345,8 +693,27 @@ def build_native_release(
     ext: dict[str, Any] | None = None,
     plen: int | None = None,
     created_at: int | None = None,
+    asset_type: str = "model",
+    skipped_files: int = 0,
+    skipped_bytes: int = 0,
+    size_category: str | None = None,
 ) -> tuple[Event, dict[str, Any], BuiltTorrent]:
     """One-pass safety validate, hash, allow-list revision derive, torrent finalize, and Kind A sign (F16)."""
+    if asset_type not in ("model", "dataset"):
+        raise ManifestError(f"unsupported asset_type: {asset_type!r}")
+    is_ds = asset_type == "dataset"
+    if is_ds:
+        if base_model:
+            raise ValueError("base_model doesn't apply to datasets")
+        segs = safety.validate_rel_path(repo)
+        if not repo.startswith(DATASET_REPO_PREFIX) or len(segs) not in (2, 3):
+            raise ManifestError(
+                f"dataset repo must be datasets/<slug> or datasets/<org>/<name>: {repo!r}"
+            )
+    elif isinstance(repo, str) and repo.startswith(DATASET_REPO_PREFIX):
+        raise ManifestError(
+            'model names can\'t start with "datasets/"; use --dataset to publish a dataset'
+        )
     if license_spdx is not None and not isinstance(license_spdx, str):
         raise ManifestError("license must be a string for native release")
     try:
@@ -378,7 +745,17 @@ def build_native_release(
         key=lambda p: torrent_order(p.split("/")),
     )
     safety.validate_path_set(rel_paths)
-    roles = {p: safety.validate_file_on_disk(root_p, p) for p in rel_paths}
+    if is_ds:
+        roles: dict[str, str] = {}
+        for p in rel_paths:
+            try:
+                roles[p] = safety.validate_file_on_disk(root_p, p, asset_type="dataset")
+            except safety.SafetyError as exc:
+                raise DatasetPolicyError(
+                    "invalid_dataset_file", f"{repo}/{p} doesn't match its file type: {exc}"
+                ) from exc
+    else:
+        roles = {p: safety.validate_file_on_disk(root_p, p) for p in rel_paths}
     eff_plen = (
         piece_length(sum((root_p / p).stat().st_size for p in rel_paths)) if plen is None else plen
     )
@@ -396,15 +773,20 @@ def build_native_release(
         for p in rel_paths
     ]
     draft: dict[str, Any] = {
-        "schema": MANIFEST_SCHEMA,
+        "schema": DATASET_MANIFEST_SCHEMA if is_ds else MANIFEST_SCHEMA,
         "repo": repo,
         "files": file_entries,
         "license": eff_license,
         "ext": dict(ext or {}),
     }
+    if is_ds:
+        ds_meta: dict[str, Any] = {"skipped": {"files": skipped_files, "bytes": skipped_bytes}}
+        if size_category:
+            ds_meta["size_category"] = size_category
+        draft["dataset"] = ds_meta
     if parent_revision is not None:
         draft["parent_revision"] = parent_revision
-    if base_model is not None:
+    if base_model is not None and not is_ds:
         draft["base_model"] = base_model
     revision = derive_native_revision(draft)
     raw, info_bytes, btih, btmh = finalize_hybrid_torrent(
@@ -422,22 +804,26 @@ def build_native_release(
         {k: v.hex() for k, v in hashed.file_roots.items()},
         hashed.file_sizes,
     )
+    t_entry: dict[str, Any] = {
+        "btih": btih,
+        "btmh": btmh,
+        "profile": PROFILE_NATIVE,
+        "role": "own",
+    }
+    if not is_ds:
+        t_entry["file_map"] = {p: p for p in rel_paths}
     body = {
         **draft,
         "revision": revision,
-        "torrents": [
-            {
-                "btih": btih,
-                "btmh": btmh,
-                "profile": PROFILE_NATIVE,
-                "role": "own",
-                "file_map": {p: p for p in rel_paths},
-            }
-        ],
+        "torrents": [t_entry],
         "torrent_file": make_torrent_file_entry(raw, torrent_urls),
         "web_seeds": list(web_seeds or []),
         "trackers": list(trackers or []),
     }
+    if is_ds:
+        ev = fit_dataset_manifest_event(keypair, body, created_at=created_at)
+        verify_manifest_event(ev, torrent_bytes=raw, enforce_profile_plen=(plen is None))
+        return ev, body, built
     return build_manifest_event(keypair, body, created_at=created_at), body, built
 
 
@@ -449,9 +835,25 @@ def build_refs_event(
     tags_map: dict[str, str] | None = None,
     ext: dict[str, Any] | None = None,
     created_at: int | None = None,
+    asset_type: str = "model",
 ) -> Event:
+    if asset_type not in ("model", "dataset"):
+        raise ManifestError(f"unsupported refs asset_type: {asset_type!r}")
+    if asset_type == "dataset":
+        segs = safety.validate_rel_path(repo)
+        if not repo.startswith(DATASET_REPO_PREFIX) or len(segs) not in (2, 3):
+            raise ManifestError(
+                f"dataset refs repo must be datasets/<slug> or datasets/<org>/<name>: {repo!r}"
+            )
+        schema = DATASET_REFS_SCHEMA
+    else:
+        if isinstance(repo, str) and repo.startswith(DATASET_REPO_PREFIX):
+            raise ManifestError(
+                'model names can\'t start with "datasets/"; use --dataset to publish a dataset'
+            )
+        schema = REFS_SCHEMA
     body: dict[str, Any] = {
-        "schema": REFS_SCHEMA,
+        "schema": schema,
         "repo": repo,
         "refs": dict(refs),
         "ext": dict(ext or {}),
@@ -476,8 +878,25 @@ def verify_refs_event(
     ):
         raise ManifestError("invalid refs event signature, kind, or signer")
     body = _parse_canonical_json(ev.content)
-    if body.get("schema") != REFS_SCHEMA or get_d_tag(ev) != body.get("repo"):
+    schema, repo = body.get("schema"), body.get("repo")
+    if (
+        schema not in (REFS_SCHEMA, DATASET_REFS_SCHEMA)
+        or not isinstance(repo, str)
+        or not repo
+        or get_d_tag(ev) != repo
+    ):
         raise ManifestError("invalid refs schema or d-tag")
+    if schema == DATASET_REFS_SCHEMA:
+        try:
+            segs = safety.validate_rel_path(repo)
+        except safety.SafetyError as exc:
+            raise ManifestError(f"invalid dataset refs repo: {exc}") from exc
+        if not repo.startswith(DATASET_REPO_PREFIX) or len(segs) not in (2, 3):
+            raise ManifestError(
+                f"dataset refs repo must be datasets/<slug> or datasets/<org>/<name>: {repo!r}"
+            )
+    elif repo.startswith(DATASET_REPO_PREFIX):
+        raise ManifestError('model refs cannot use reserved "datasets/" prefix')
     for field, req in (("refs", True), ("tags", False)):
         val = body.get(field)
         if val is None:
@@ -497,6 +916,8 @@ def build_nip35_event(
 ) -> Event:
     if is_ext_btv1_manifest(manifest_body):
         raise ManifestError("NIP-35 mirror events are not emitted for ext-btv1-1 manifests")
+    if manifest_asset_type(manifest_body) == "dataset":
+        raise ManifestError("NIP-35 mirror events are not emitted for dataset manifests")
     t0, repo, rev = manifest_body["torrents"][0], manifest_body["repo"], manifest_body["revision"]
     tags = [
         ["title", f"{repo}@{rev}"],
@@ -682,6 +1103,8 @@ def _verify_ext_btv1_manifest(
         or get_d_tag(ev) != f"{repo}@{rev}"
     ):
         raise ManifestError("invalid repo, revision, or d-tag")
+    if repo.startswith(DATASET_REPO_PREFIX):
+        raise ManifestError('model manifests cannot use reserved "datasets/" prefix')
     safety.validate_rel_path(repo)
     if not isinstance(lic, str) or not lic.strip() or not isinstance(files, list):
         raise ManifestError("missing license or invalid files list")
@@ -823,6 +1246,21 @@ def verify_manifest_event(
             or get_d_tag(ev) != f"{repo}@{rev}"
         ):
             raise ManifestError("invalid repo, revision, or d-tag")
+        is_dataset = manifest_asset_type(body) == "dataset"
+        if is_dataset:
+            if serialized_event_bytes(ev) > MANIFEST_MAX_EVENT_BYTES:
+                raise ManifestError(
+                    f"serialized dataset manifest exceeds {MANIFEST_MAX_EVENT_BYTES} byte limit"
+                )
+            repo_segs = safety.validate_rel_path(repo)
+            if not repo.startswith(DATASET_REPO_PREFIX) or len(repo_segs) not in (2, 3):
+                raise ManifestError(
+                    f"dataset repo must be datasets/<slug> or datasets/<org>/<name>: {repo!r}"
+                )
+            if "base_model" in body:
+                raise ManifestError("base_model doesn't apply to datasets")
+        elif repo.startswith(DATASET_REPO_PREFIX):
+            raise ManifestError('model manifests cannot use reserved "datasets/" prefix')
         if not isinstance(lic, str) or not lic or not isinstance(files, list) or not files:
             raise ManifestError("missing license or files")
         if expected_parent is not None and body.get("parent_revision") != expected_parent:
@@ -844,8 +1282,11 @@ def verify_manifest_event(
             )
         if pinned_is_bridged is not None and is_bridged != pinned_is_bridged:
             raise PinConflictError("replacement manifest cannot change native/bridged release type")
+        has_data_file = False
+        included_bytes = 0
         for f in files:
-            if f.get("role") != safety.classify_file_role(f["path"]):
+            expected_role = classify_manifest_path(body, f["path"])
+            if f.get("role") != expected_role:
                 raise ManifestError(f"role mismatch for {f['path']!r}")
             sz, sha, proot = f.get("size"), f.get("sha256"), f.get("pieces_root")
             if (
@@ -861,6 +1302,61 @@ def verify_manifest_event(
                 or (sz == 0 and proot)
             ):
                 raise ManifestError(f"invalid pieces_root for native file {f['path']!r}")
+            if is_dataset:
+                if expected_role == "data":
+                    if sz <= 0:
+                        raise ManifestError(f"dataset data file cannot be empty: {f['path']!r}")
+                    has_data_file = True
+                else:
+                    max_sz = safety.dataset_file_max_bytes(f["path"], expected_role)
+                    if max_sz is not None and sz > max_sz:
+                        raise ManifestError(
+                            f"dataset {expected_role} file exceeds {max_sz}-byte limit: {f['path']!r}"
+                        )
+                included_bytes += sz
+
+        if is_dataset:
+            if not has_data_file:
+                raise ManifestError("dataset manifest must include at least one data file")
+            ds_meta = body.get("dataset")
+            if not isinstance(ds_meta, dict):
+                raise ManifestError("dataset manifest requires 'dataset' metadata object")
+            unknown_ds = set(ds_meta) - {"size_category", "skipped"}
+            if unknown_ds or "skipped" not in ds_meta:
+                raise ManifestError(
+                    "dataset object must contain 'skipped' and only optional 'size_category'"
+                )
+            if "size_category" in ds_meta:
+                sc = ds_meta["size_category"]
+                if not isinstance(sc, str) or sc not in DATASET_SIZE_CATEGORIES:
+                    raise ManifestError(f"invalid dataset.size_category: {sc!r}")
+            skipped = ds_meta["skipped"]
+            if not isinstance(skipped, dict) or set(skipped) != {"files", "bytes"}:
+                raise ManifestError("dataset.skipped must have exact keys 'files' and 'bytes'")
+            sk_files, sk_bytes = skipped["files"], skipped["bytes"]
+            if (
+                isinstance(sk_files, bool)
+                or not isinstance(sk_files, int)
+                or not (0 <= sk_files <= MAX_DATASET_SKIPPED_FILES)
+            ):
+                raise ManifestError(
+                    f"dataset.skipped.files must be an integer in 0..{MAX_DATASET_SKIPPED_FILES}"
+                )
+            if (
+                isinstance(sk_bytes, bool)
+                or not isinstance(sk_bytes, int)
+                or not (0 <= sk_bytes <= _MAX_SAFE_INT)
+            ):
+                raise ManifestError(
+                    f"dataset.skipped.bytes must be an integer in 0..{_MAX_SAFE_INT}"
+                )
+            total_ds_bytes = included_bytes + sk_bytes
+            if total_ds_bytes > DEFAULT_HF_MAX_DATASET_BYTES:
+                raise ManifestError(
+                    f"{repo} total size {total_ds_bytes} exceeds the {DEFAULT_HF_MAX_DATASET_BYTES}-byte dataset cap"
+                )
+            if included_bytes * 10 < total_ds_bytes * 9:
+                raise ManifestError(f"{repo}: supported files cover less than 90% of its data")
 
         if is_bridged:
             if (
@@ -874,6 +1370,15 @@ def verify_manifest_event(
             hf_segs = safety.validate_rel_path(hf["repo"])
             if len(hf_segs) != 2 or not all(_HF_SEG.match(s) for s in hf_segs):
                 raise ManifestError(f"invalid hf_origin.repo (must be org/model): {hf['repo']!r}")
+            if is_dataset:
+                if (
+                    len(repo_segs) != 3
+                    or hf.get("repo_type") != "dataset"
+                    or repo != f"{DATASET_REPO_PREFIX}{hf['repo']}"
+                ):
+                    raise ManifestError(
+                        "bridged dataset manifest requires 3-segment repo matching datasets/<hf_origin.repo> and hf_origin.repo_type == 'dataset'"
+                    )
         elif rev != derive_native_revision(body):
             raise ManifestError("native revision mismatch against allow-list")
 
@@ -885,6 +1390,11 @@ def verify_manifest_event(
                 and t.get("role") in _HYBRID_TORRENT_ROLES
             ):
                 raise ManifestError("invalid torrent entry")
+            if is_dataset:
+                if t.get("role") != "own":
+                    raise ManifestError("dataset manifests only allow torrent role 'own'")
+                if "file_map" in t:
+                    raise ManifestError("file_map is forbidden in dataset manifests")
             _check_profile_role_origin(t.get("profile"), t.get("role"), is_bridged=is_bridged)
         if pinned_btmh is not None and primary["btmh"] != pinned_btmh:
             raise PinConflictError(
@@ -945,8 +1455,9 @@ def verify_manifest_event(
                 if raw_t is not None
                 else profile_piece_length(primary["profile"], sum(f["size"] for f in files))
             )
+            asset_type = manifest_asset_type(body)
             for f in files:
-                safety.validate_file_on_disk(root_p, f["path"])
+                safety.validate_file_on_disk(root_p, f["path"], asset_type=asset_type)
             hashed = hash_sources_once(
                 from_folder(root_p, [f["path"].split("/") for f in files]),
                 eff_plen,

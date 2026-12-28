@@ -1002,7 +1002,7 @@
       return data;
     }
 
-    async function switchChain(provider, targetChainId) {
+    async function switchChain(provider, targetChainId, retryHint) {
       const chain = PINNED_CHAINS[Number(targetChainId)];
       if (!chain) throw new Error("Unsupported chain " + targetChainId);
       const curHex = await provider.request({ method: "eth_chainId" });
@@ -1035,7 +1035,7 @@
       if (afterId !== chain.chainId) {
         throw new Error(
           "Your wallet did not switch to " + chain.name + ". Select " + chain.name +
-            " in your wallet app, then tap Connect Wallet & Donate again."
+            " in your wallet app, then " + (retryHint || "tap Connect Wallet & Donate again.")
         );
       }
       return chain;
@@ -2385,6 +2385,7 @@
 
   const api = {
     CANONICAL_ESCROW_CONTRACT,
+    ZERO_ADDRESS,
     PINNED_PUBLIC_VERIFIER_THRESHOLD,
     PINNED_PUBLIC_VERIFIERS,
     PINNED_CHAINS,
@@ -2400,6 +2401,14 @@
     CUSTOM_DAYS,
     CUSTOM_MIN_PER_CHECK_CENTS,
     RECEIPT_STORAGE_KEY,
+    isAddress,
+    normAddr,
+    isBytes32,
+    normBytes32,
+    padAddrWord,
+    readWordHex,
+    readUintWord,
+    readStrictAddrWord,
     encodeBalanceOf,
     encodeAllowance,
     encodeGetBounty,
@@ -2414,15 +2423,18 @@
     toChecksumAddr,
     deriveDonationSalt,
     bountyIdOf,
+    parseChainId,
     formatManualAddNetwork,
     validatePinnedVerifiers,
     verifyPreparedQuote,
+    isUserRejection,
     discoverWallets,
     loadReceipts,
     saveReceipt,
     makeReceiptObject,
     parseBountyCreatedFromReceipt,
     createDonationEngine,
+    domEl,
     mountDonatePanel,
     mountReclaimPanel,
   };

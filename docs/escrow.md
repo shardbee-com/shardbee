@@ -215,3 +215,11 @@ shardbee bounty claim <bounty_id> --address 0xYourSeederWallet --rpc-url "$BASE_
 # Direct EIP-1559 submission (runs eth_chainId, eth_getCode, and eth_call simulation first):
 # shardbee bounty claim <bounty_id> --address 0xYourSeederWallet --rpc-url "$BASE_RPC_URL" --private-key-env SEEDER_PK --wait
 ```
+
+### Claiming in a browser (`/claim`)
+
+Seeders can also check signed earnings and send claims from a browser wallet at `/claim` on the public catalog:
+
+- **Wallet prefill and third-party payers:** Connecting a wallet prefills the payout address, and you can replace it with another seeder's address to pay the network fee on their behalf. `ShardBeeEscrow.claim` always sends the reward to the payout address, never the transaction sender.
+- **On-chain checks:** The browser checks the escrow contract, token, claim deadline, verifier threshold, remaining funds, native gas balance, and an `eth_call` simulation through your wallet before requesting a signature.
+- **When the CLI is still needed:** Use `shardbee bounty claim` if you do not use a browser wallet, need to claim against a private or custom relay not indexed by the catalog, want to script or batch claims, or need to fall back to a lower signed milestone when remaining escrow funds are smaller than the latest milestone.

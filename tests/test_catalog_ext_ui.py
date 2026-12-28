@@ -85,7 +85,7 @@ def test_ext_btv1_unspoofable_attribution_and_sql_filter_parity(tmp_path: Path) 
 
     sample_files = [
         {"path": "config.json", "size": 512, "role": "config"},
-        {"path": "model.safetensors", "size": 10_000, "role": "weights"},
+        {"path": "model.safetensors", "size": 2_000_000, "role": "weights"},
     ]
 
     # Trusted crawler publishes: official magnet (magnet-only), academic torrents (files checked), nostr (files checked)
@@ -112,7 +112,7 @@ def test_ext_btv1_unspoofable_attribution_and_sql_filter_parity(tmp_path: Path) 
         crawler_kp,
         repo="community/Nostr-Weights-GGUF",
         btih=btih_nostr,
-        files=[{"path": "model.gguf", "size": 25_000, "role": "weights"}],
+        files=[{"path": "model.gguf", "size": 2_500_000, "role": "weights"}],
         source="nostr",
         created_at=DEMO_BASE_TS + 120,
     )
@@ -201,7 +201,7 @@ def test_ext_btv1_unspoofable_attribution_and_sql_filter_parity(tmp_path: Path) 
                 assert m_ac["origin_label"] == "From Academic Torrents"
                 assert m_ac["verified"] is False
                 assert m_ac["pull_supported"] is False
-                assert m_ac["total_bytes"] == 10_512
+                assert m_ac["total_bytes"] == 2_000_512
                 assert m_ac["verification_label"] == LABEL_EXT_CRAWLER_CHECKED
 
                 # Trusted nostr

@@ -2018,3 +2018,666 @@ def test_serve_all_temporarily_ineligible_resumes_without_backoff(
     # Registered on the next scan (~1 s) without hitting the 900 s backoff!
     assert resolve_count[0] == 1
     assert answered_events == ["33" * 16]
+
+
+def _make_cache_harness(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tags: tuple[str, ...] = ("rel-a",),
+) -> dict[str, Any]:
+    import argparse
+    import ipaddress
+    import socket
+
+    from shardbee.bounty import build_bounty_accept
+
+    loopback = str(ipaddress.IPv4Address(socket.INADDR_LOOPBACK))
+    pub_kp = KeyPair.from_hex("d1" * 32)
+    model_kp = KeyPair.from_hex("d2" * 32)
+    seeder_kp = KeyPair.from_hex("d3" * 32)
+    _, seeder_evm = ANVIL_ACCOUNTS[4]
+    raw_vs, offer_vs = _make_backend_test_verifiers(monkeypatch, pub_kp)
+    home = tmp_path / "home_cache"
+    p = get_paths(home)
+    p.ensure_dirs()
+    p.key_file.write_text(encode_nsec(seeder_kp.seckey.hex()) + "\n", encoding="utf-8")
+    now_ts = int(time.time())
+    items: list[dict[str, Any]] = []
+    by_btmh: dict[str, tuple[dict[str, Any], Any, Path]] = {}
+    for idx, tag in enumerate(tags):
+        d_dir, ev_m, body, raw_t, meta = _make_seeded_release(
+            tmp_path / "models", model_kp, repo=f"org/{tag}", seed_tag=tag
+        )
+        q = build_donation_offer_draft(
+            publisher_pubkey=pub_kp.pubkey_hex,
+            manifest_body=body,
+            manifest_event_id=ev_m.id,
+            sponsor_address=ANVIL_ACCOUNTS[0][1],
+            chain_id=8453,
+            token="USDC",
+            amount_or_atomic="10.00",
+            start_at=now_ts - 600 + idx * 10,
+            verifiers=offer_vs,
+            threshold=2,
+        )
+        ev_o = build_donation_offer_event(pub_kp, q, created_at=now_ts - 600 + idx * 10)
+        acc = build_bounty_accept(
+            seeder_kp,
+            bounty_id=q.bounty_id,
+            sponsor_pubkey=pub_kp.pubkey_hex,
+            btmh=meta.btmh,
+            endpoint="198.51.100.10:6881",
+            payout_address=seeder_evm,
+            chain_asset=q.chain_asset,
+            created_at=now_ts - 400 + idx,
+        )
+        by_btmh[meta.btmh] = (body, meta, d_dir)
+        items.append(
+            {
+                "dir": d_dir,
+                "ev_m": ev_m,
+                "body": body,
+                "raw_t": raw_t,
+                "meta": meta,
+                "q": q,
+                "ev_o": ev_o,
+                "acc": acc,
+            }
+        )
+
+    async def _ok_funded(*_a: Any, **_kw: Any) -> dict[str, Any]:
+        return {"funded": True}
+
+    monkeypatch.setattr(cli, "_verify_offer_funded_onchain", _ok_funded)
+
+    class _MemBackend:
+        def list_eligible_btmhs(self) -> set[str]:
+            return set(by_btmh)
+
+        def is_still_eligible(self, btmh: str) -> bool:
+            return btmh in by_btmh
+
+        async def resolve_release(
+            self, offer: dict[str, Any], *, require_pieces: bool = False
+        ) -> tuple[dict[str, Any], Any, Path]:
+            return by_btmh[str(offer["btmh"])]
+
+        def approve_enrollment(
+            self, bounty_id: str, offer: dict[str, Any], pubkey_hex: str
+        ) -> tuple[bool, str]:
+            return True, ""
+
+        def withdraw(self, bounty_id: str) -> None:
+            return None
+
+    def _ns(**over: Any) -> argparse.Namespace:
+        base: dict[str, Any] = dict(
+            watch=False,
+            max_seconds=0,
+            poll_interval=0.05,
+            now=None,
+            data_dir=None,
+            auto_enrol=False,
+            enrol_interval=60.0,
+            max_bounties=25,
+            endpoint="198.51.100.10:6881",
+            payout_address=seeder_evm,
+            rpc_url=[f"base=http://{loopback}:8545"],
+            any_sponsor=False,
+            trusted_sponsor=None,
+            sponsor=None,
+        )
+        base.update(over)
+        return argparse.Namespace(**base)
+
+    return {
+        "p": p,
+        "pub_kp": pub_kp,
+        "seeder_kp": seeder_kp,
+        "v0_kp": raw_vs[0][2],
+        "offer_vs": offer_vs,
+        "now_ts": now_ts,
+        "items": items,
+        "backend": _MemBackend(),
+        "ns": _ns,
+    }
+
+
+def _count_file_digests(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    import hashlib
+
+    seen: list[str] = []
+    orig = hashlib.file_digest
+
+    def _spy(fp: Any, alg: str, *a: Any, **kw: Any) -> Any:
+        seen.append(str(getattr(fp, "name", "")))
+        return orig(fp, alg, *a, **kw)
+
+    monkeypatch.setattr(hashlib, "file_digest", _spy)
+    return seen
+
+
+def _replace_file_atomic(target: Path, data: bytes) -> None:
+    import os
+
+    tmp = target.parent / f".{target.name}.new"
+    tmp.write_bytes(data)
+    os.replace(tmp, target)
+
+
+@pytest.mark.timeout(30)
+def test_restart_reuses_verified_files_without_hashing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    h = _make_cache_harness(tmp_path, monkeypatch, ("reuse-a",))
+    it = h["items"][0]
+    digests = _count_file_digests(monkeypatch)
+
+    async def _run() -> None:
+        async with FakeRelay() as relay:
+            relay.inject_event(it["ev_o"])
+            with Store(h["p"].db_path) as st:
+                rc1 = await cli._serve_all_bounties(
+                    h["ns"](auto_enrol=True),
+                    st,
+                    h["p"],
+                    [relay.url],
+                    True,
+                    backend=h["backend"],
+                    emit_json=True,
+                )
+            assert rc1 == 0
+            out1 = json.loads(capsys.readouterr().out)
+            assert out1["serving_bounties"] == [it["q"].bounty_id]
+            assert len(digests) == len(it["body"]["files"])
+
+            digests.clear()
+            picks = pick_challenge_blocks(it["meta"], it["body"], nonce="44" * 32, k=4)
+            ch = build_challenge(
+                h["v0_kp"],
+                bounty_id=it["q"].bounty_id,
+                btmh=it["meta"].btmh,
+                challenge_id="44" * 16,
+                epoch=0,
+                seeder_pubkey=h["seeder_kp"].pubkey_hex,
+                nonce="44" * 32,
+                issued_at=h["now_ts"],
+                deadline_at=h["now_ts"] + 120,
+                picks=picks,
+                created_at=h["now_ts"],
+            )
+            relay.inject_event(ch)
+            events: list[tuple[str, dict[str, Any]]] = []
+            with Store(h["p"].db_path) as st2:
+                rc2 = await cli._serve_all_bounties(
+                    h["ns"](auto_enrol=False),
+                    st2,
+                    h["p"],
+                    [relay.url],
+                    True,
+                    backend=h["backend"],
+                    progress=lambda k, d: events.append((k, d)),
+                    emit_json=True,
+                )
+            assert rc2 == 0
+            out2 = json.loads(capsys.readouterr().out)
+            assert out2["serving_bounties"] == [it["q"].bounty_id]
+            assert digests == []
+            assert (
+                "recovery",
+                {"registered": 1, "cached": 1, "waiting": 0, "failed": 0, "cache_write_errors": 0},
+            ) in events
+            resps = [e for e in relay.all_events() if e.kind == KIND_BOUNTY_RESPONSE]
+            assert any(verify_response(r)["challenge_id"] == "44" * 16 for r in resps)
+
+    asyncio.run(_run())
+
+
+@pytest.mark.timeout(30)
+def test_changed_file_is_rehashed_and_others_are_not(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    h = _make_cache_harness(tmp_path, monkeypatch, ("partial-hash",))
+    it = h["items"][0]
+    digests = _count_file_digests(monkeypatch)
+
+    async def _run() -> None:
+        with Store(h["p"].db_path) as st:
+            st.upsert_bounty_event(it["ev_o"], it["q"].bounty_id)
+            st.upsert_bounty_event(it["acc"], it["q"].bounty_id)
+            assert (
+                await cli._serve_all_bounties(
+                    h["ns"](), st, h["p"], [], True, backend=h["backend"], emit_json=True
+                )
+                == 0
+            )
+        capsys.readouterr()
+        assert len(digests) == len(it["body"]["files"])
+
+        target = it["dir"] / "shard-1.safetensors"
+        _replace_file_atomic(target, target.read_bytes())
+        digests.clear()
+        with Store(h["p"].db_path) as st2:
+            assert (
+                await cli._serve_all_bounties(
+                    h["ns"](), st2, h["p"], [], True, backend=h["backend"], emit_json=True
+                )
+                == 0
+            )
+        out2 = json.loads(capsys.readouterr().out)
+        assert out2["serving_bounties"] == [it["q"].bounty_id]
+        assert len(digests) == 1 and digests[0].endswith("shard-1.safetensors")
+
+    asyncio.run(_run())
+
+
+@pytest.mark.timeout(30)
+def test_wrong_content_same_size_is_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from shardbee.bounty import manifest_digest
+
+    h = _make_cache_harness(tmp_path, monkeypatch, ("corrupt-same-sz",))
+    it = h["items"][0]
+    m_dig = manifest_digest(it["body"])
+
+    async def _run() -> None:
+        with Store(h["p"].db_path) as st:
+            st.upsert_bounty_event(it["ev_o"], it["q"].bounty_id)
+            st.upsert_bounty_event(it["acc"], it["q"].bounty_id)
+            assert (
+                await cli._serve_all_bounties(
+                    h["ns"](), st, h["p"], [], True, backend=h["backend"], emit_json=True
+                )
+                == 0
+            )
+            before_rows = st.get_bounty_verified_files(it["meta"].btmh, m_dig)
+        capsys.readouterr()
+
+        target = it["dir"] / "shard-1.safetensors"
+        orig_bytes = target.read_bytes()
+        _replace_file_atomic(target, bytes(b ^ 0xFF for b in orig_bytes))
+        with Store(h["p"].db_path) as st2:
+            assert (
+                await cli._serve_all_bounties(
+                    h["ns"](), st2, h["p"], [], True, backend=h["backend"], emit_json=True
+                )
+                == 0
+            )
+            after_rows = st2.get_bounty_verified_files(it["meta"].btmh, m_dig)
+        out2 = json.loads(capsys.readouterr().out)
+        assert out2["serving_bounties"] == []
+        assert after_rows["shard-2.safetensors"] == before_rows["shard-2.safetensors"]
+
+    asyncio.run(_run())
+
+
+@pytest.mark.timeout(45)
+def test_restart_warm_release_not_delayed_by_replaced_shard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+
+    h = _make_cache_harness(tmp_path, monkeypatch, ("warm-a", "warm-b"))
+    items = sorted(h["items"], key=lambda x: x["q"].bounty_id)
+    cold, warm = items[0], items[1]
+    assert cold["q"].bounty_id < warm["q"].bounty_id
+
+    async def _run() -> None:
+        with Store(h["p"].db_path) as st0:
+            for it in (cold, warm):
+                st0.upsert_bounty_event(it["ev_o"], it["q"].bounty_id)
+                st0.upsert_bounty_event(it["acc"], it["q"].bounty_id)
+            assert (
+                await cli._serve_all_bounties(
+                    h["ns"](), st0, h["p"], [], True, backend=h["backend"], emit_json=False
+                )
+                == 0
+            )
+
+        cold_target = cold["dir"] / "shard-1.safetensors"
+        _replace_file_atomic(cold_target, cold_target.read_bytes())
+
+        cold_started, cold_release = threading.Event(), threading.Event()
+        orig_digest = hashlib.file_digest
+
+        def _blocking_digest(fp: Any, alg: str, *a: Any, **kw: Any) -> Any:
+            if Path(str(getattr(fp, "name", ""))) == cold_target:
+                cold_started.set()
+                cold_release.wait(timeout=10.0)
+            return orig_digest(fp, alg, *a, **kw)
+
+        monkeypatch.setattr(hashlib, "file_digest", _blocking_digest)
+        events_seen: list[tuple[str, dict[str, Any]]] = []
+
+        async with FakeRelay() as relay:
+            warm_picks = pick_challenge_blocks(warm["meta"], warm["body"], nonce="55" * 32, k=4)
+            warm_ch = build_challenge(
+                h["v0_kp"],
+                bounty_id=warm["q"].bounty_id,
+                btmh=warm["meta"].btmh,
+                challenge_id="55" * 16,
+                epoch=0,
+                seeder_pubkey=h["seeder_kp"].pubkey_hex,
+                nonce="55" * 32,
+                issued_at=h["now_ts"],
+                deadline_at=h["now_ts"] + 120,
+                picks=warm_picks,
+                created_at=h["now_ts"],
+            )
+            cold_picks = pick_challenge_blocks(cold["meta"], cold["body"], nonce="66" * 32, k=4)
+            cold_ch = build_challenge(
+                h["v0_kp"],
+                bounty_id=cold["q"].bounty_id,
+                btmh=cold["meta"].btmh,
+                challenge_id="66" * 16,
+                epoch=0,
+                seeder_pubkey=h["seeder_kp"].pubkey_hex,
+                nonce="66" * 32,
+                issued_at=h["now_ts"],
+                deadline_at=h["now_ts"] + 120,
+                picks=cold_picks,
+                created_at=h["now_ts"] + 1,
+            )
+            with Store(h["p"].db_path) as st:
+                task = asyncio.create_task(
+                    cli._serve_all_bounties(
+                        h["ns"](watch=True, max_seconds=0, enrol_interval=60.0),
+                        st,
+                        h["p"],
+                        [relay.url],
+                        True,
+                        backend=h["backend"],
+                        background_enroll=True,
+                        progress=lambda k, d: events_seen.append((k, d)),
+                        emit_json=False,
+                    )
+                )
+                try:
+                    for _ in range(100):
+                        if cold_started.is_set():
+                            break
+                        await asyncio.sleep(0.05)
+                    assert cold_started.is_set()
+
+                    relay.inject_event(warm_ch)
+                    for _ in range(100):
+                        if any(
+                            verify_response(r)["challenge_id"] == "55" * 16
+                            for r in relay.all_events()
+                            if r.kind == KIND_BOUNTY_RESPONSE
+                        ):
+                            break
+                        await asyncio.sleep(0.05)
+                    assert not cold_release.is_set()
+                    assert any(
+                        verify_response(r)["challenge_id"] == "55" * 16
+                        for r in relay.all_events()
+                        if r.kind == KIND_BOUNTY_RESPONSE
+                    )
+                    assert not any(k == "recovery" for k, _ in events_seen)
+
+                    cold_release.set()
+                    for _ in range(100):
+                        if any(k == "recovery" for k, _ in events_seen):
+                            break
+                        await asyncio.sleep(0.05)
+                    rec = [d for k, d in events_seen if k == "recovery"]
+                    assert rec == [
+                        {
+                            "registered": 2,
+                            "cached": 1,
+                            "waiting": 0,
+                            "failed": 0,
+                            "cache_write_errors": 0,
+                        }
+                    ]
+
+                    relay.inject_event(cold_ch)
+                    for _ in range(100):
+                        if any(
+                            verify_response(r)["challenge_id"] == "66" * 16
+                            for r in relay.all_events()
+                            if r.kind == KIND_BOUNTY_RESPONSE
+                        ):
+                            break
+                        await asyncio.sleep(0.05)
+                    assert any(
+                        verify_response(r)["challenge_id"] == "66" * 16
+                        for r in relay.all_events()
+                        if r.kind == KIND_BOUNTY_RESPONSE
+                    )
+                finally:
+                    cold_release.set()
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(_run())
+
+
+@pytest.mark.timeout(30)
+def test_new_enrollment_uses_and_fills_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    h = _make_cache_harness(tmp_path, monkeypatch, ("two-bounties",))
+    it = h["items"][0]
+    q2 = build_donation_offer_draft(
+        publisher_pubkey=h["pub_kp"].pubkey_hex,
+        manifest_body=it["body"],
+        manifest_event_id=it["ev_m"].id,
+        sponsor_address=ANVIL_ACCOUNTS[0][1],
+        chain_id=8453,
+        token="USDC",
+        amount_or_atomic="12.00",
+        start_at=h["now_ts"] - 500,
+        verifiers=h["offer_vs"],
+        threshold=2,
+    )
+    ev_o2 = build_donation_offer_event(h["pub_kp"], q2, created_at=h["now_ts"] - 500)
+    assert q2.bounty_id != it["q"].bounty_id
+    digests = _count_file_digests(monkeypatch)
+
+    async def _run() -> None:
+        async with FakeRelay() as relay:
+            relay.inject_event(it["ev_o"])
+            relay.inject_event(ev_o2)
+            with Store(h["p"].db_path) as st:
+                rc = await cli._serve_all_bounties(
+                    h["ns"](auto_enrol=True),
+                    st,
+                    h["p"],
+                    [relay.url],
+                    True,
+                    backend=h["backend"],
+                    emit_json=True,
+                )
+            assert rc == 0
+            out = json.loads(capsys.readouterr().out)
+            assert set(out["serving_bounties"]) == {it["q"].bounty_id, q2.bounty_id}
+            assert len(digests) == len(it["body"]["files"])
+
+    asyncio.run(_run())
+
+
+@pytest.mark.timeout(30)
+def test_cache_errors_fall_back_to_hashing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import sqlite3
+
+    h = _make_cache_harness(tmp_path, monkeypatch, ("cache-err",))
+    it = h["items"][0]
+    digests = _count_file_digests(monkeypatch)
+
+    async def _run() -> None:
+        with Store(h["p"].db_path) as st:
+            st.upsert_bounty_event(it["ev_o"], it["q"].bounty_id)
+            st.upsert_bounty_event(it["acc"], it["q"].bounty_id)
+            monkeypatch.setattr(
+                st,
+                "get_bounty_verified_files",
+                lambda *_a: (_ for _ in ()).throw(sqlite3.OperationalError("locked")),
+            )
+            assert (
+                await cli._serve_all_bounties(
+                    h["ns"](), st, h["p"], [], True, backend=h["backend"], emit_json=True
+                )
+                == 0
+            )
+        out1 = json.loads(capsys.readouterr().out)
+        assert out1["serving_bounties"] == [it["q"].bounty_id]
+        assert len(digests) == len(it["body"]["files"])
+
+        digests.clear()
+        events: list[tuple[str, dict[str, Any]]] = []
+        with Store(h["p"].db_path) as st2:
+            st2._conn.execute("DELETE FROM bounty_verified_files")
+            st2._conn.commit()
+            monkeypatch.setattr(
+                st2,
+                "replace_bounty_verified_files",
+                lambda *_a: (_ for _ in ()).throw(sqlite3.OperationalError("readonly")),
+            )
+            assert (
+                await cli._serve_all_bounties(
+                    h["ns"](),
+                    st2,
+                    h["p"],
+                    [],
+                    True,
+                    backend=h["backend"],
+                    progress=lambda k, d: events.append((k, d)),
+                    emit_json=True,
+                )
+                == 0
+            )
+        out2 = json.loads(capsys.readouterr().out)
+        assert out2["serving_bounties"] == [it["q"].bounty_id]
+        assert len(digests) == len(it["body"]["files"])
+        assert (
+            "recovery",
+            {"registered": 1, "cached": 0, "waiting": 0, "failed": 0, "cache_write_errors": 1},
+        ) in events
+
+    asyncio.run(_run())
+
+
+@pytest.mark.timeout(30)
+def test_manifest_digest_or_sha_change_misses_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from shardbee.bounty import manifest_digest
+    from shardbee.bounty.proof import file_stat_sig
+
+    h = _make_cache_harness(tmp_path, monkeypatch, ("cache-miss",))
+    it = h["items"][0]
+    m_dig = manifest_digest(it["body"])
+    digests = _count_file_digests(monkeypatch)
+    real_rows = {
+        mf["path"]: (mf["sha256"], file_stat_sig(it["dir"] / mf["path"]))
+        for mf in it["body"]["files"]
+    }
+
+    async def _run() -> None:
+        with Store(h["p"].db_path) as st:
+            st.upsert_bounty_event(it["ev_o"], it["q"].bounty_id)
+            st.upsert_bounty_event(it["acc"], it["q"].bounty_id)
+            st.replace_bounty_verified_files(it["meta"].btmh, "0" * 64, real_rows)
+            assert (
+                await cli._serve_all_bounties(
+                    h["ns"](), st, h["p"], [], True, backend=h["backend"], emit_json=True
+                )
+                == 0
+            )
+        capsys.readouterr()
+        assert len(digests) == len(it["body"]["files"])
+
+        digests.clear()
+        tampered = dict(real_rows)
+        sig0 = real_rows["shard-1.safetensors"][1]
+        tampered["shard-1.safetensors"] = ("f" * 64, sig0)
+        with Store(h["p"].db_path) as st2:
+            st2.replace_bounty_verified_files(it["meta"].btmh, m_dig, tampered)
+            assert (
+                await cli._serve_all_bounties(
+                    h["ns"](), st2, h["p"], [], True, backend=h["backend"], emit_json=True
+                )
+                == 0
+            )
+        capsys.readouterr()
+        assert len(digests) == 1 and digests[0].endswith("shard-1.safetensors")
+
+    asyncio.run(_run())
+
+
+def test_bounty_verified_files_store_roundtrip(tmp_path: Path) -> None:
+    db_path = tmp_path / "bvf.sqlite3"
+    big_dev = (1 << 63) + 7
+    big_ino = (1 << 63) + 12345
+    row_a = (
+        "a" * 64,
+        (
+            "/tmp/a.bin",
+            big_dev,
+            big_ino,
+            1024,
+            1_700_000_000_000_000_000,
+            1_700_000_000_000_000_001,
+        ),
+    )
+    row_b = ("b" * 64, ("/tmp/b.bin", 1, 2, 2048, 100, 200))
+    row_c = ("c" * 64, ("/tmp/c.bin", 3, 4, 4096, 300, 400))
+
+    with Store(db_path) as st:
+        st.replace_bounty_verified_files("1" * 64, "2" * 64, {"a.bin": row_a, "b.bin": row_b})
+        assert st.get_bounty_verified_files("1" * 64, "2" * 64) == {"a.bin": row_a, "b.bin": row_b}
+        st.replace_bounty_verified_files("1" * 64, "2" * 64, {"c.bin": row_c})
+        assert st.get_bounty_verified_files("1" * 64, "2" * 64) == {"c.bin": row_c}
+        st._conn.execute("DROP TABLE bounty_verified_files")
+        st._conn.commit()
+
+    with Store(db_path) as st2:
+        assert st2.get_bounty_verified_files("1" * 64, "2" * 64) == {}
+        st2.replace_bounty_verified_files("1" * 64, "2" * 64, {"a.bin": row_a})
+        assert st2.get_bounty_verified_files("1" * 64, "2" * 64) == {"a.bin": row_a}
+        assert int(st2._conn.execute("PRAGMA user_version").fetchone()[0]) == 1
+
+
+@pytest.mark.timeout(20)
+def test_recovery_counts_ineligible_served_bounty_as_waiting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    h = _make_cache_harness(tmp_path, monkeypatch, ("rev-wait",))
+    it = h["items"][0]
+    eligible = [True]
+    monkeypatch.setattr(h["backend"], "is_still_eligible", lambda _b: eligible[0])
+    recs: list[dict[str, int]] = []
+
+    def _on_prog(kind: str, data: dict[str, Any]) -> None:
+        if kind == "recovery":
+            recs.append(dict(data))
+            if data["registered"] == 1:
+                eligible[0] = False
+
+    async def _run() -> None:
+        with Store(h["p"].db_path) as st:
+            st.upsert_bounty_event(it["ev_o"], it["q"].bounty_id)
+            st.upsert_bounty_event(it["acc"], it["q"].bounty_id)
+            assert (
+                await cli._serve_all_bounties(
+                    h["ns"](watch=True, max_seconds=1.6, enrol_interval=1.0),
+                    st,
+                    h["p"],
+                    [],
+                    True,
+                    backend=h["backend"],
+                    progress=_on_prog,
+                    emit_json=False,
+                )
+                == 0
+            )
+
+    asyncio.run(_run())
+    assert len(recs) == 2
+    assert recs[0]["registered"] == 1 and recs[0]["waiting"] == 0
+    assert recs[1]["registered"] == 0 and recs[1]["waiting"] == 1

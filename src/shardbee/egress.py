@@ -368,9 +368,10 @@ class EgressServer:
     def _run_fetch(self, domain: str) -> nip05.Nip05Result:
         if self._fetcher is not None:
             return self._fetcher(domain)
+        name, bare_domain = nip05.split_badge_claim(domain)
         return nip05.fetch_name(
-            domain,
-            "_",
+            bare_domain,
+            name,
             timeout_s=self._remote_budget_s,
             resolver=self._resolver,
             source_ip=self.source_ip,
@@ -383,7 +384,7 @@ class EgressServer:
             await writer.drain()
 
     async def _handle_check(self, domain: str, writer: asyncio.StreamWriter) -> None:
-        if nip05.parse_root_claim(f"_@{domain}") != domain:
+        if nip05.parse_badge_claim(domain) != domain:
             _LOG.warning("egress failure: %s", "refused")
             await self._send_reply(
                 writer,
@@ -611,7 +612,7 @@ async def check(
     *,
     timeout_s: float = RPC_DEADLINE_S,
 ) -> nip05.Nip05Result:
-    """Ask the local egress helper to check `_@domain`; raise EgressUnavailable on egress error."""
+    """Ask the local egress helper to check a badge claim (`domain` or `name@domain`); raise EgressUnavailable on egress error."""
     if type(domain) is not str:
         raise EgressUnavailable("bad_reply")
     reply = await _rpc(

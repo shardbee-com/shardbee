@@ -12,7 +12,7 @@ import hashlib
 import json
 import os
 import re
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -25,6 +25,7 @@ from shardbee.bounty.events import (
 )
 from shardbee.bounty.proof import eligible_piece_ranges
 from shardbee.constants import DONATION_PUBLISHER_ENV, PUBLIC_VERIFIERS_ENV
+from shardbee.dataset_policy import release_eligible
 from shardbee.evm import (
     ESCROW_MODE_EVM_V1,
     MAINNET_ESCROW_CHAIN_IDS,
@@ -582,12 +583,19 @@ def check_donation_eligibility(
     torrent_bytes: bytes | None = None,
     meta: TorrentMeta | None = None,
     k_blocks: int = DONATION_K_BLOCKS,
+    manifest_pubkey: str = "",
+    trusted_crawlers: Iterable[str] = frozenset(),
 ) -> DonationEligibility:
     """Verify a release is eligible for managed donations (hybrid BEP 52, inline/stored torrent, >= k_blocks pieces)."""
     if not isinstance(manifest_body, dict):
         return DonationEligibility(False, "manifest body must be a dict")
     if is_ext_btv1_manifest(manifest_body):
         return DonationEligibility(False, "ext-btv1 releases are not eligible for donations")
+    ok_ds, reason_ds = release_eligible(
+        manifest_body, manifest_pubkey, trusted_crawlers=trusted_crawlers
+    )
+    if not ok_ds:
+        return DonationEligibility(False, reason_ds)
 
     repo = str(manifest_body.get("repo") or "").strip()
     revision = str(manifest_body.get("revision") or "").strip().lower()
@@ -682,8 +690,15 @@ def build_donation_offer_draft(
     check_eligibility: bool = True,
     slots: int | None = None,
     days: int | None = None,
+    manifest_pubkey: str = "",
+    trusted_crawlers: Iterable[str] = frozenset(),
 ) -> DonationQuote:
     """Compute D11 recipe, deterministic unsigned Kind 33005 offer, salt, ids, and exact calldata."""
+    ok_ds, reason_ds = release_eligible(
+        manifest_body, manifest_pubkey, trusted_crawlers=trusted_crawlers
+    )
+    if not ok_ds:
+        raise DonationRecipeError(reason_ds)
     spec = get_chain_spec(chain_id)
     if spec is None:
         raise DonationRecipeError(f"unsupported chain_id: {chain_id}")
@@ -714,6 +729,8 @@ def build_donation_offer_draft(
             manifest_event_id=manifest_event_id,
             torrent_bytes=torrent_bytes,
             meta=meta,
+            manifest_pubkey=manifest_pubkey,
+            trusted_crawlers=trusted_crawlers,
         )
         if not elig.eligible:
             raise DonationRecipeError(elig.reason)

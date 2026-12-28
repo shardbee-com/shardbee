@@ -425,3 +425,251 @@ def test_pr7_engine_url_caps_prefix_priority_dedup_and_off_loop_dns(
             await t_task
 
     asyncio.run(_check_daemon_off_loop())
+
+
+def _install_state_spy(eng: LibtorrentEngine, target_key: str) -> list[int]:
+    import libtorrent as lt
+    from shardbee.engine import _ih_key
+
+    states: list[int] = []
+    orig = eng._dispatch
+
+    def _spy(alert: object) -> None:
+        if isinstance(alert, lt.state_changed_alert) and alert.handle.is_valid():
+            if _ih_key(alert.handle.info_hashes()) == target_key:
+                states.extend((int(alert.prev_state), int(alert.state)))
+        orig(alert)
+
+    eng._dispatch = _spy  # type: ignore[method-assign]
+    return states
+
+
+async def _seed_and_save_resume(
+    raw: bytes, seed_root: Path, *, check_unstripped: list[bool] | None = None
+) -> bytes:
+    import libtorrent as lt
+
+    with LibtorrentEngine(SessionConfig(allow_loopback_urls=True)) as seeder:
+        if check_unstripped is not None:
+            orig = seeder._dispatch
+
+            def _capture(alert: object) -> None:
+                if isinstance(alert, lt.save_resume_data_alert):
+                    entry = lt.write_resume_data(alert.params)
+                    check_unstripped.append(b"trees" in entry or "trees" in entry)
+                orig(alert)
+
+            seeder._dispatch = _capture  # type: ignore[method-assign]
+        k = seeder.add_torrent(raw, seed_root)
+        await seeder.wait_complete(k, timeout=15.0)
+        return await seeder.save_resume_data(k, timeout=10.0)
+
+
+@pytest.mark.timeout(45)
+def test_saved_resume_has_no_trees_and_reloads_without_checking(tmp_path: Path) -> None:
+    import libtorrent as lt
+
+    async def _run() -> None:
+        seed_root, dl_root = tmp_path / "seed", tmp_path / "dl"
+        dl_root.mkdir()
+        raw, btmh, weights, config = _build_fixture(seed_root, "http://127.0.0.1:9/announce")
+        unstripped_has_trees: list[bool] = []
+        resume_blob = await _seed_and_save_resume(
+            raw, seed_root, check_unstripped=unstripped_has_trees
+        )
+        assert unstripped_has_trees == [True]
+        decoded = lt.bdecode(resume_blob)
+        assert b"trees" not in decoded and "trees" not in decoded
+
+        checking = int(lt.torrent_status.states.checking_files)
+        with LibtorrentEngine(SessionConfig(allow_loopback_urls=True)) as ctrl:
+            ctrl_states = _install_state_spy(ctrl, btmh)
+            kc = ctrl.add_torrent(raw, seed_root)
+            await ctrl.wait_complete(kc, timeout=15.0)
+        assert checking in ctrl_states
+
+        with (
+            LibtorrentEngine(SessionConfig(allow_loopback_urls=True)) as restarted,
+            LibtorrentEngine(SessionConfig(allow_loopback_urls=True)) as leecher,
+        ):
+            states = _install_state_spy(restarted, btmh)
+            kr = restarted.add_torrent(raw, seed_root, resume_data=resume_blob)
+            assert await restarted.wait_checked(kr, timeout=15.0)
+            await restarted.wait_complete(kr, timeout=15.0)
+            assert restarted.status(kr).is_seeding and states and checking not in states
+            kl = leecher.add_torrent(raw, dl_root)
+            leecher.connect_peer(kl, "127.0.0.1", restarted.listen_port)
+            await leecher.wait_complete(kl, timeout=20.0)
+            assert await leecher.read_range(kl, "weights.safetensors", 0, len(weights)) == weights
+            assert await leecher.read_range(kl, "config.json", 0, len(config)) == config
+
+    asyncio.run(_run())
+
+
+@pytest.mark.timeout(45)
+def test_compact_resume_without_piece_layers_seeds(tmp_path: Path) -> None:
+    import libtorrent as lt
+    from shardbee.engine import _ti_to_torrent_bytes
+
+    async def _run() -> None:
+        seed_root, dl_root = tmp_path / "seed", tmp_path / "dl"
+        dl_root.mkdir()
+        raw, btmh, weights, config = _build_fixture(seed_root, "http://127.0.0.1:9/announce")
+        info_only = _ti_to_torrent_bytes(lt.torrent_info(raw))
+        assert b"piece layers" not in lt.bdecode(info_only)
+        resume_blob = await _seed_and_save_resume(raw, seed_root)
+
+        checking = int(lt.torrent_status.states.checking_files)
+        with (
+            LibtorrentEngine(SessionConfig(allow_loopback_urls=True)) as restarted,
+            LibtorrentEngine(SessionConfig(allow_loopback_urls=True)) as leecher,
+        ):
+            states = _install_state_spy(restarted, btmh)
+            kr = restarted.add_torrent(info_only, seed_root, resume_data=resume_blob)
+            assert await restarted.wait_checked(kr, timeout=15.0)
+            await restarted.wait_complete(kr, timeout=15.0)
+            assert restarted.status(kr).is_seeding and states and checking not in states
+            kl = leecher.add_torrent(raw, dl_root)
+            leecher.connect_peer(kl, "127.0.0.1", restarted.listen_port)
+            await leecher.wait_complete(kl, timeout=20.0)
+            assert await leecher.read_range(kl, "weights.safetensors", 0, len(weights)) == weights
+            assert await leecher.read_range(kl, "config.json", 0, len(config)) == config
+
+    asyncio.run(_run())
+
+
+@pytest.mark.timeout(45)
+def test_compact_resume_keeps_partial_pieces(tmp_path: Path) -> None:
+    import libtorrent as lt
+
+    async def _run() -> None:
+        seed_root, dl_root = tmp_path / "seed", tmp_path / "dl"
+        dl_root.mkdir()
+        raw, btmh, weights, config = _build_fixture(seed_root, "http://127.0.0.1:9/announce")
+        meta = parse_torrent(raw)
+        only_w = [0 if (f.is_pad or f.path != "weights.safetensors") else 4 for f in meta.files]
+        all_f = [0 if f.is_pad else 4 for f in meta.files]
+        num_pieces = lt.torrent_info(raw).num_pieces()
+
+        with LibtorrentEngine(SessionConfig(allow_loopback_urls=True)) as leecher:
+            with LibtorrentEngine(SessionConfig(allow_loopback_urls=True)) as seeder:
+                ks = seeder.add_torrent(raw, seed_root)
+                await seeder.wait_complete(ks, timeout=15.0)
+                kl = leecher.add_torrent(raw, dl_root, file_priorities=only_w)
+                leecher.connect_peer(kl, "127.0.0.1", seeder.listen_port)
+                await leecher.wait_complete(kl, timeout=20.0)
+            leecher.pause_torrent(kl)
+            leecher.set_file_priorities(kl, all_f)
+            h = leecher._get_handle(kl)
+            bitmap = [bool(h.have_piece(i)) for i in range(num_pieces)]
+            assert any(bitmap) and not all(bitmap)
+            resume_blob = await leecher.save_resume_data(kl, timeout=10.0)
+            decoded = lt.bdecode(resume_blob)
+            assert b"trees" not in decoded and "trees" not in decoded
+
+        checking = int(lt.torrent_status.states.checking_files)
+        with LibtorrentEngine(SessionConfig(allow_loopback_urls=True)) as resumed:
+            states = _install_state_spy(resumed, btmh)
+            kr = resumed.add_torrent(raw, dl_root, resume_data=resume_blob)
+            await asyncio.sleep(0.3)
+            hr = resumed._get_handle(kr)
+            assert [bool(hr.have_piece(i)) for i in range(num_pieces)] == bitmap
+            assert not resumed.status(kr).is_finished and checking not in states
+            with LibtorrentEngine(SessionConfig(allow_loopback_urls=True)) as seeder2:
+                ks2 = seeder2.add_torrent(raw, seed_root)
+                await seeder2.wait_complete(ks2, timeout=15.0)
+                resumed.connect_peer(kr, "127.0.0.1", seeder2.listen_port)
+                await resumed.wait_complete(kr, timeout=20.0)
+                assert (
+                    await resumed.read_range(kr, "weights.safetensors", 0, len(weights)) == weights
+                )
+                assert await resumed.read_range(kr, "config.json", 0, len(config)) == config
+
+    asyncio.run(_run())
+
+
+@pytest.mark.timeout(30)
+def test_resume_save_never_bdecodes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import libtorrent as lt
+    from shardbee.torrent import profile
+
+    async def _run() -> None:
+        seed_root = tmp_path / "seed"
+        raw, _, _, _ = _build_fixture(seed_root, "http://127.0.0.1:9/announce")
+        calls: list[str] = []
+        orig_prof, orig_lt = profile.bdecode, lt.bdecode
+        with LibtorrentEngine(SessionConfig(allow_loopback_urls=True)) as seeder:
+            k = seeder.add_torrent(raw, seed_root)
+            await seeder.wait_complete(k, timeout=15.0)
+            monkeypatch.setattr(
+                profile, "bdecode", lambda *a, **kw: (calls.append("p"), orig_prof(*a, **kw))[1]
+            )
+            monkeypatch.setattr(
+                lt, "bdecode", lambda *a, **kw: (calls.append("lt"), orig_lt(*a, **kw))[1]
+            )
+            blob = await seeder.save_resume_data(k, timeout=10.0)
+        assert len(blob) > 0 and calls == []
+
+    asyncio.run(_run())
+
+
+@pytest.mark.timeout(20)
+def test_resume_serialization_error_settles_waiter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+    import libtorrent as lt
+
+    async def _run() -> None:
+        seed_root = tmp_path / "seed"
+        raw, _, _, _ = _build_fixture(seed_root, "http://127.0.0.1:9/announce")
+        with LibtorrentEngine(SessionConfig(allow_loopback_urls=True)) as seeder:
+            k = seeder.add_torrent(raw, seed_root)
+            await seeder.wait_complete(k, timeout=15.0)
+            monkeypatch.setattr(
+                lt, "write_resume_data", lambda _p: (_ for _ in ()).throw(RuntimeError("boom"))
+            )
+            t0 = time.monotonic()
+            with pytest.raises(OSError, match="RuntimeError"):
+                await seeder.save_resume_data(k, timeout=10.0)
+            assert time.monotonic() - t0 < 2.0
+
+    asyncio.run(_run())
+
+
+@pytest.mark.timeout(30)
+def test_read_resume_accepts_more_than_default_tokens(tmp_path: Path) -> None:
+    import libtorrent as lt
+    from shardbee.engine import read_resume
+
+    async def _run() -> None:
+        seed_root = tmp_path / "seed"
+        raw, _, _, _ = _build_fixture(seed_root, "http://127.0.0.1:9/announce")
+        blob = await _seed_and_save_resume(raw, seed_root)
+        assert max(lt.bdecode(blob).keys()) < b"zzzz_pad" and blob.endswith(b"e")
+        inflated = blob[:-1] + b"8:zzzz_padl" + (b"i1e" * 3_000_005) + b"ee"
+        with pytest.raises((RuntimeError, ValueError)):
+            lt.read_resume_data(inflated)
+        assert read_resume(inflated) is not None
+
+    asyncio.run(_run())
+
+
+@pytest.mark.timeout(30)
+def test_compact_restart_leaves_file_signatures_unchanged(tmp_path: Path) -> None:
+    from shardbee.bounty.proof import file_stat_sig
+
+    async def _run() -> None:
+        seed_root = tmp_path / "seed"
+        raw, _, _, _ = _build_fixture(seed_root, "http://127.0.0.1:9/announce")
+        meta = parse_torrent(raw)
+        files = [seed_root / meta.name / f.path for f in meta.files if not f.is_pad]
+        before = {p.name: file_stat_sig(p) for p in files}
+        resume_blob = await _seed_and_save_resume(raw, seed_root)
+        with LibtorrentEngine(SessionConfig(allow_loopback_urls=True)) as restarted:
+            kr = restarted.add_torrent(raw, seed_root, resume_data=resume_blob)
+            await restarted.wait_complete(kr, timeout=15.0)
+            assert restarted.status(kr).is_seeding
+            assert {p.name: file_stat_sig(p) for p in files} == before
+
+    asyncio.run(_run())

@@ -2557,3 +2557,115 @@ def test_hf_stream_windowed_ranges_resumes_retries_and_validation() -> None:
         hf.cdn_hits.clear()
         assert _fetch(len(payload)) == payload
         assert [h["range"] for h in hf.cdn_hits] == [None]
+
+
+def test_hf_stream_st_alias_selection_multichunk_reuse_and_invalid_abort(tmp_path: Path) -> None:
+    """D2/D5: .st selection, >64 KiB header byte identity, invalid abort before publish, and release reuse."""
+    payload = bytes((i * 19 + 5) % 256 for i in range(4096))
+    hdr = json.dumps(
+        {
+            "__metadata__": {"p": "x" * 70_000},
+            "w": {"dtype": "U8", "shape": [4096], "data_offsets": [0, 4096]},
+        },
+        separators=(",", ":"),
+    ).encode()
+    st_bytes, curator_kp, now_ts = (
+        struct.pack("<Q", len(hdr)) + hdr + payload,
+        KeyPair.generate(),
+        1_760_100_000.0,
+    )
+
+    async def _run() -> None:
+        with _MockHFServer() as hf:
+            hf.add_repo("org/no-weights-st", commit="1" * 40, license_tag="mit")
+            hf.add_file("org/no-weights-st", "1" * 40, "config.json", b"{}\n")
+            with pytest.raises(HFSkippedError) as exc_info:
+                inspect_hf_repo(
+                    "org/no-weights-st",
+                    hf_endpoint=hf.base_url,
+                    max_model_bytes=10**7,
+                    allow_loopback=True,
+                )
+            assert exc_info.value.reason == "no_safe_weights" and ".st" in str(exc_info.value)
+
+            repo, commit = "org/st-valid", "2" * 40
+            hf.add_repo(repo, commit=commit, license_tag="Custom-License-1.0")
+            for rel, data, lfs in (
+                ("model.st", st_bytes, True),
+                ("LICENSE", b"Custom\n", False),
+                ("NOTICE", b"Notice\n", False),
+                ("README.md", b"# ST Model\n", False),
+                ("config.json", b'{"arch":"t"}\n', False),
+                ("modeling.py", b"print(1)\n", False),
+                ("weights.bin", b"bad\n", True),
+            ):
+                hf.add_file(repo, commit, rel, data, is_lfs=lfs)
+            plan = inspect_hf_repo(
+                repo, hf_endpoint=hf.base_url, max_model_bytes=10**7, allow_loopback=True
+            )
+            assert plan.license == "Custom-License-1.0"
+            assert [(f.path, f.role) for f in plan.files] == [
+                ("LICENSE", "license"),
+                ("NOTICE", "license"),
+                ("README.md", "doc"),
+                ("config.json", "config"),
+                ("model.st", "weights"),
+            ]
+            res = stream_build_hf_torrent(
+                plan, hf_endpoint=hf.base_url, rate_bps=0, chunk_size=16384, allow_loopback=True
+            )
+            assert res.built.file_hashes["model.st"] == hashlib.sha256(st_bytes).hexdigest()
+            assert res.built.file_sizes["model.st"] == len(st_bytes)
+
+            hf.add_repo("org/st-bad", commit="3" * 40, license_tag="mit")
+            hf.add_file("org/st-bad", "3" * 40, "bad.st", st_bytes[:128], is_lfs=True)
+            blobs_dir = tmp_path / "blobs"
+            cfg = CrawlerConfig(
+                state_dir=tmp_path / "st_state",
+                torrent_blob_dir=blobs_dir,
+                relays=(),
+                curators=(curator_kp.pubkey_hex,),
+                hf_endpoint=hf.base_url,
+                hf_daily_budget_bytes=10**7,
+                hf_ondemand_max_model_bytes=10**7,
+                enable_official=False,
+                enable_academic_torrents=False,
+                enable_nostr35=False,
+                enable_hf_trending=False,
+                allow_loopback=True,
+            )
+            cr = CrawlerRunner(cfg, clock=lambda: now_ts)
+            try:
+
+                def _q(jid: str, r: str, ts: float) -> None:
+                    cr.state.upsert_hf_job(
+                        job_id=f"ondemand:{jid}",
+                        request_id=jid,
+                        curator=curator_kp.pubkey_hex,
+                        repo=r,
+                        revision="main",
+                        commit_sha="",
+                        is_ondemand=True,
+                        max_size_bytes=10**7,
+                        state="queued",
+                        now=ts,
+                    )
+
+                _q("st-bad", "org/st-bad", now_ts)
+                assert (await cr.run_hf_cycle())["results"][0]["state"] == "failed"
+                assert cr.state.get_hf_release("org/st-bad", "3" * 40) is None
+                assert not blobs_dir.exists() or not list(blobs_dir.iterdir())
+                _q("st-ok-1", repo, now_ts + 1)
+                assert (await cr.run_hf_cycle())["results"][0]["state"] == "published"
+                rel1 = cr.state.get_hf_release(repo, commit)
+                assert rel1 is not None and rel1["btmh"] == res.built.btmh
+                hf.cdn_hits.clear()
+                _q("st-ok-2", repo, now_ts + 2)
+                assert (await cr.run_hf_cycle())["results"][0][
+                    "state"
+                ] == "published" and not hf.cdn_hits
+                assert cr.state.get_hf_release(repo, commit)["btmh"] == rel1["btmh"]
+            finally:
+                cr.close()
+
+    asyncio.run(_run())

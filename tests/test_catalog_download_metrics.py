@@ -1799,7 +1799,7 @@ def test_transient_own_snapshot_oserror_retries_without_overwriting_higher_snaps
 
 
 def test_internal_tracker_network_allows_configured_overlay_subnet(monkeypatch) -> None:
-    """Swarm overlay_main is outside RFC1918 (doc range stands in): the configured CIDR must admit it."""
+    """A network outside RFC1918 (doc range stands in): the configured CIDR must admit it."""
     assert parse_internal_networks(()) == RFC1918_NETWORKS
     for bad in ("0.0.0.0/0", "127.0.0.0/8", "169.254.0.0/16"):
         with pytest.raises(ValueError):
@@ -1831,3 +1831,385 @@ def test_internal_tracker_network_allows_configured_overlay_subnet(monkeypatch) 
             resolver=lambda _h, _p: ["198.51.100.121"],
             allowed_networks=overlay,
         )
+
+
+def _make_live_model_event_ex(
+    kp: Any,
+    repo: str,
+    *,
+    seed: str = "m1",
+    created_at: int = DEMO_BASE_TS,
+    license_spdx: str = "Apache-2.0",
+    reuse_torrent: tuple[bytes, str, str] | None = None,
+) -> tuple[Any, dict[str, Any], bytes]:
+    files_map = {
+        "config.json": _make_json({"seed": seed}),
+        "model.safetensors": _make_safetensors(seed),
+    }
+    rel_paths = sorted(files_map)
+    hashed = hash_sources_once(
+        [(p.split("/"), lambda b=files_map[p]: io.BytesIO(b)) for p in rel_paths],
+        piece_length(sum(len(b) for b in files_map.values())),
+        compute_sums=True,
+    )
+    draft = {
+        "schema": MANIFEST_SCHEMA,
+        "repo": repo,
+        "files": [
+            {
+                "path": p,
+                "size": hashed.file_sizes[p],
+                "sha256": hashed.file_hashes[p],
+                "role": safety.classify_file_role(p),
+                "pieces_root": hashed.file_roots[p].hex(),
+            }
+            for p in rel_paths
+        ],
+        "license": license_spdx,
+    }
+    rev = derive_native_revision(draft)
+    if reuse_torrent is not None:
+        raw_t, btih, btmh = reuse_torrent
+    else:
+        raw_t, _, btih, btmh = finalize_hybrid_torrent(rev, hashed, [])
+    body = {
+        **draft,
+        "revision": rev,
+        "torrents": [
+            {
+                "btih": btih,
+                "btmh": btmh,
+                "profile": PROFILE_NATIVE,
+                "role": "own",
+                "file_map": {p: p for p in rel_paths},
+            }
+        ],
+        "torrent_file": (
+            {"sha256": hashlib.sha256(raw_t).hexdigest(), "urls": []}
+            if reuse_torrent is not None
+            else make_torrent_file_entry(raw_t)
+        ),
+        "web_seeds": [],
+        "trackers": [],
+    }
+    ev = build_manifest_event(kp, body, created_at=created_at)
+    return ev, body, raw_t
+
+
+def test_downloads_sort_matches_model_totals() -> None:
+    from shardbee.catalog.indexer import CatalogIndexer
+
+    kp = demo_keypair("dl-sort-match-pub")
+    # Model A: 3 revisions — two share the same btih (duplicate across revisions) + one distinct btih.
+    ev_a1, body_a1, raw_a1 = _make_live_model_event_ex(
+        kp, "org/model-multi", seed="a1", created_at=DEMO_BASE_TS + 10, license_spdx="Apache-2.0"
+    )
+    btih_a1 = body_a1["torrents"][0]["btih"]
+    btmh_a1 = body_a1["torrents"][0]["btmh"]
+    ev_a2, body_a2, _ = _make_live_model_event_ex(
+        kp,
+        "org/model-multi",
+        seed="a1",
+        created_at=DEMO_BASE_TS + 20,
+        license_spdx="MIT",
+        reuse_torrent=(raw_a1, btih_a1, btmh_a1),
+    )
+    assert body_a2["revision"] != body_a1["revision"]
+    assert body_a2["torrents"][0]["btih"] == btih_a1
+    ev_a3, body_a3, _ = _make_live_model_event_ex(
+        kp, "org/model-multi", seed="a3", created_at=DEMO_BASE_TS + 30
+    )
+    btih_a3 = body_a3["torrents"][0]["btih"]
+    assert btih_a3 != btih_a1
+
+    # Model B: single btih with overlapping hybrid v1/v2 observations across two trackers.
+    ev_b, body_b, _ = _make_live_model_event_ex(
+        kp, "org/model-hybrid", seed="b1", created_at=DEMO_BASE_TS + 40
+    )
+    btih_b = body_b["torrents"][0]["btih"]
+
+    # Model C: known zero.
+    ev_c, body_c, _ = _make_live_model_event_ex(
+        kp, "org/model-zero", seed="c1", created_at=DEMO_BASE_TS + 50
+    )
+    btih_c = body_c["torrents"][0]["btih"]
+
+    # Model D: unknown count (no btih in metrics).
+    ev_d, _body_d, _ = _make_live_model_event_ex(
+        kp, "org/model-unknown", seed="d1", created_at=DEMO_BASE_TS + 60
+    )
+
+    with Store(":memory:") as st:
+        idx = CatalogIndexer(
+            st, CatalogConfig(mode="live"), clock=lambda: float(DEMO_BASE_TS + 100)
+        )
+        metrics = DownloadMetrics(
+            st,
+            tracker_ids=("primary", "standby"),
+            clock=lambda: float(DEMO_BASE_TS + 100),
+        )
+        idx.metrics = metrics
+        assert (
+            idx.ingest_events(
+                [ev_a1, ev_a2, ev_a3, ev_b, ev_c, ev_d], now=DEMO_BASE_TS + 100
+            ).accepted
+            == 6
+        )
+
+        # Apply observations:
+        # btih_a1: primary v1=7, v2=5 -> max=7; standby v1=3 -> total 10 (must NOT double count across rev a1/a2)
+        # btih_a3: primary v1=4 -> total 4; Model A expected = 14
+        # btih_b: primary v1=6, v2=9 -> max=9; standby v1=2, v2=8 -> max=8; Model B expected = 17
+        # btih_c: primary v1=0 -> Model C expected = 0
+        metrics.apply_tracker_readings(
+            "primary",
+            {},
+            {
+                (btih_a1, "v1"): 7,
+                (btih_a1, "v2"): 5,
+                (btih_a3, "v1"): 4,
+                (btih_b, "v1"): 6,
+                (btih_b, "v2"): 9,
+                (btih_c, "v1"): 0,
+            },
+        )
+        metrics.apply_tracker_readings(
+            "standby",
+            {},
+            {
+                (btih_a1, "v1"): 3,
+                (btih_b, "v1"): 2,
+                (btih_b, "v2"): 8,
+            },
+        )
+
+        listing = idx.list_models(sort="downloads", limit=24)
+        by_repo = {item["repo"]: item for item in listing["items"]}
+        assert set(by_repo) == {
+            "org/model-multi",
+            "org/model-hybrid",
+            "org/model-zero",
+            "org/model-unknown",
+        }
+        assert by_repo["org/model-multi"]["tracker_completed"] == 14
+        assert by_repo["org/model-hybrid"]["tracker_completed"] == 17
+        assert by_repo["org/model-zero"]["tracker_completed"] == 0
+        assert by_repo["org/model-unknown"]["tracker_completed"] is None
+
+        for item in listing["items"]:
+            btihs, shas = st.catalog_get_repo_metric_keys(item["pubkey"], item["repo"])
+            expected = metrics.model_totals(btihs, shas)["tracker_completed"]
+            assert item["tracker_completed"] == expected
+
+
+def test_downloads_sort_order_and_paging() -> None:
+    from shardbee.catalog.indexer import CatalogIndexer
+
+    kp = demo_keypair("dl-sort-order-pub")
+    now_ts = DEMO_BASE_TS + 200
+    specs = [
+        ("org/top", "s1", DEMO_BASE_TS + 10, "Apache-2.0", 25, False, 0),
+        ("org/tie-live-hi", "s2", DEMO_BASE_TS + 11, "MIT", 10, True, 8),
+        ("org/tie-live-lo", "s3", DEMO_BASE_TS + 12, "MIT", 10, True, 2),
+        ("org/tie-offline-new", "s4", DEMO_BASE_TS + 50, "Apache-2.0", 10, False, 0),
+        ("org/zero-live", "s5", DEMO_BASE_TS + 13, "Apache-2.0", 0, True, 5),
+        ("org/unknown-live", "s6", DEMO_BASE_TS + 14, "MIT", None, True, 3),
+        ("org/zero-offline-new", "s7", DEMO_BASE_TS + 40, "Apache-2.0", 0, False, 0),
+        ("org/unknown-offline-old", "s8", DEMO_BASE_TS + 5, "Apache-2.0", None, False, 0),
+    ]
+    events = []
+    btih_by_repo: dict[str, str] = {}
+    for repo, seed, ts, lic, _dl, _live, _seeders in specs:
+        ev, body, _ = _make_live_model_event_ex(
+            kp, repo, seed=seed, created_at=ts, license_spdx=lic
+        )
+        events.append(ev)
+        btih_by_repo[repo] = body["torrents"][0]["btih"]
+
+    with Store(":memory:") as st:
+        idx = CatalogIndexer(st, CatalogConfig(mode="live"), clock=lambda: float(now_ts))
+        metrics = DownloadMetrics(st, tracker_ids=("primary",), clock=lambda: float(now_ts))
+        idx.metrics = metrics
+        assert idx.ingest_events(events, now=now_ts).accepted == len(events)
+
+        readings: dict[tuple[str, str], int] = {}
+        for repo, _seed, _ts, _lic, dl, is_live, seeders in specs:
+            btih = btih_by_repo[repo]
+            if dl is not None:
+                readings[(btih, "v1")] = dl
+            if is_live:
+                st.upsert_swarm_stats(
+                    btih=btih,
+                    seeders=seeders,
+                    leechers=0,
+                    completed=0,
+                    trackers_ok=1,
+                    trackers_total=1,
+                    checked_at=float(now_ts),
+                    scrape_status="ok",
+                )
+        metrics.apply_tracker_readings("primary", {}, readings)
+
+        expected_order = [
+            "org/top",
+            "org/tie-live-hi",
+            "org/tie-live-lo",
+            "org/tie-offline-new",
+            "org/zero-live",
+            "org/unknown-live",
+            "org/zero-offline-new",
+            "org/unknown-offline-old",
+        ]
+        full = idx.list_models(sort="downloads", limit=24, offset=0)
+        assert full["total"] == len(specs)
+        assert [m["repo"] for m in full["items"]] == expected_order
+
+        # Total matches live_first total.
+        lf = idx.list_models(sort="live_first", limit=24, offset=0)
+        assert full["total"] == lf["total"]
+
+        # Paging across pages 1..3 reproduces the exact global order.
+        p1 = idx.list_models(sort="downloads", limit=3, offset=0)
+        p2 = idx.list_models(sort="downloads", limit=3, offset=3)
+        p3 = idx.list_models(sort="downloads", limit=3, offset=6)
+        assert p1["total"] == p2["total"] == p3["total"] == len(specs)
+        assert [m["repo"] for m in (p1["items"] + p2["items"] + p3["items"])] == expected_order
+
+        # Filters still work with sort=downloads.
+        mit_only = idx.list_models(sort="downloads", license_spdx="MIT", limit=24)
+        assert mit_only["total"] == 3
+        assert [m["repo"] for m in mit_only["items"]] == [
+            "org/tie-live-hi",
+            "org/tie-live-lo",
+            "org/unknown-live",
+        ]
+        live_only = idx.list_models(sort="downloads", live=True, limit=24)
+        assert live_only["total"] == 4
+        assert [m["repo"] for m in live_only["items"]] == [
+            "org/tie-live-hi",
+            "org/tie-live-lo",
+            "org/zero-live",
+            "org/unknown-live",
+        ]
+
+
+def test_downloads_sort_falls_back_when_unavailable(tmp_path: Path) -> None:
+    from shardbee.catalog.indexer import CatalogIndexer
+
+    kp = demo_keypair("dl-sort-fallback-pub")
+    now_ts = DEMO_BASE_TS + 300
+    ev1, body1, _ = _make_live_model_event_ex(
+        kp, "org/older-live", seed="f1", created_at=DEMO_BASE_TS + 10
+    )
+    ev2, body2, _ = _make_live_model_event_ex(
+        kp, "org/newer-offline", seed="f2", created_at=DEMO_BASE_TS + 50
+    )
+    btih1 = body1["torrents"][0]["btih"]
+    btih2 = body2["torrents"][0]["btih"]
+
+    # 1. No trackers configured -> btih_totals() is None -> live_first order with null counts.
+    with Store(":memory:") as st:
+        idx = CatalogIndexer(st, CatalogConfig(mode="live"), clock=lambda: float(now_ts))
+        idx.metrics = DownloadMetrics(st, tracker_ids=(), clock=lambda: float(now_ts))
+        assert idx.metrics.btih_totals() is None
+        assert idx.ingest_events([ev1, ev2], now=now_ts).accepted == 2
+        st.upsert_swarm_stats(
+            btih=btih1,
+            seeders=4,
+            leechers=0,
+            completed=0,
+            trackers_ok=1,
+            trackers_total=1,
+            checked_at=float(now_ts),
+            scrape_status="ok",
+        )
+        lf = idx.list_models(sort="live_first", limit=24)
+        dl = idx.list_models(sort="downloads", limit=24)
+        assert (
+            [m["repo"] for m in dl["items"]]
+            == [m["repo"] for m in lf["items"]]
+            == [
+                "org/older-live",
+                "org/newer-offline",
+            ]
+        )
+        assert all(m["tracker_completed"] is None for m in dl["items"])
+
+        # 2. Metrics not ready (shared metrics dir before first tick) -> falls back to live_first with null counts.
+        mdir = tmp_path / "unready_metrics"
+        mdir.mkdir()
+        unready = DownloadMetrics(
+            st, metrics_dir=mdir, tracker_ids=("primary",), clock=lambda: float(now_ts)
+        )
+        unready.apply_tracker_readings("primary", {}, {(btih2, "v1"): 99})
+        assert unready.ready() is False
+        assert unready.btih_totals() is None
+        idx.metrics = unready
+        dl_unready = idx.list_models(sort="downloads", limit=24)
+        assert [m["repo"] for m in dl_unready["items"]] == [m["repo"] for m in lf["items"]]
+        assert all(m["tracker_completed"] is None for m in dl_unready["items"])
+
+    # 3. Demo mode -> live_first order with null counts even if metrics object were attached.
+    from shardbee.catalog.demo import seed_demo_indexer
+
+    with Store(":memory:") as st_demo:
+        idx_demo = CatalogIndexer(st_demo, CatalogConfig(mode="demo"))
+        seed_demo_indexer(idx_demo)
+        lf_demo = idx_demo.list_models(sort="live_first", limit=24)
+        demo_metrics = DownloadMetrics(
+            st_demo, tracker_ids=("primary",), clock=lambda: float(now_ts)
+        )
+        demo_metrics.apply_tracker_readings(
+            "primary", {}, {(lf_demo["items"][-1]["btih"], "v1"): 999}
+        )
+        idx_demo.metrics = demo_metrics
+        dl_demo = idx_demo.list_models(sort="downloads", limit=24)
+        assert [m["repo"] for m in dl_demo["items"]] == [m["repo"] for m in lf_demo["items"]]
+        assert len(dl_demo["items"]) > 0
+        assert all(m["tracker_completed"] is None for m in dl_demo["items"])
+
+
+def test_tracker_completed_null_in_other_sorts() -> None:
+    from shardbee.catalog.indexer import VALID_MODEL_SORTS, CatalogIndexer
+
+    kp = demo_keypair("dl-sort-null-pub")
+    now_ts = DEMO_BASE_TS + 400
+    ev, body, _ = _make_live_model_event_ex(
+        kp, "org/counted", seed="n1", created_at=DEMO_BASE_TS + 10
+    )
+    btih = body["torrents"][0]["btih"]
+
+    with Store(":memory:") as st:
+        idx = CatalogIndexer(st, CatalogConfig(mode="live"), clock=lambda: float(now_ts))
+        metrics = DownloadMetrics(st, tracker_ids=("primary",), clock=lambda: float(now_ts))
+        idx.metrics = metrics
+        assert idx.ingest_events([ev], now=now_ts).accepted == 1
+        st.upsert_swarm_stats(
+            btih=btih,
+            seeders=1,
+            leechers=0,
+            completed=0,
+            trackers_ok=1,
+            trackers_total=1,
+            checked_at=float(now_ts),
+            scrape_status="ok",
+        )
+        metrics.apply_tracker_readings("primary", {}, {(btih, "v1"): 42})
+
+        # Sanity: downloads sort returns 42.
+        dl = idx.list_models(sort="downloads", limit=10)
+        assert dl["items"][0]["tracker_completed"] == 42
+
+        # Every other sort returns tracker_completed=None.
+        for other_sort in sorted(VALID_MODEL_SORTS - {"downloads"}):
+            res = idx.list_models(sort=other_sort, limit=10)
+            assert len(res["items"]) == 1
+            assert res["items"][0]["tracker_completed"] is None, f"sort={other_sort}"
+
+        # Homepage query (limit=6, offset=0, sort=live_first) and latest_added return tracker_completed=None.
+        home = idx.list_models(sort="live_first", limit=6, offset=0)
+        assert len(home["items"]) == 1
+        assert home["items"][0]["tracker_completed"] is None
+        latest = idx.list_latest_added(limit=6)
+        assert len(latest["items"]) == 1
+        assert latest["items"][0]["tracker_completed"] is None

@@ -1,7 +1,7 @@
 """Shared stdlib-only display license normalization and extraction helpers.
 
 Strictly stdlib + shardbee.constants only (no libtorrent, bridge, or catalog imports).
-Licenses are display metadata and never block publishing, importing, crawling, or seeding.
+Display licenses never block models, but datasets use the open list in OPEN_DATASET_LICENSES.
 """
 
 from __future__ import annotations
@@ -317,3 +317,108 @@ def display_license_label(raw: Any) -> str:
     if not s or s.lower() == UNSPECIFIED_LICENSE:
         return UNSPECIFIED_LICENSE_LABEL
     return s
+
+
+# Fail-closed open dataset license allowlist (D5; separate from _SPDX_DISPLAY_MAP).
+_DATASET_LICENSE_ALIASES: dict[str, str] = {
+    "cc0-1.0": "CC0-1.0",
+    "cc0": "CC0-1.0",
+    "pddl-1.0": "PDDL-1.0",
+    "pddl": "PDDL-1.0",
+    "unlicense": "Unlicense",
+    "cc-by-3.0": "CC-BY-3.0",
+    "cc-by-4.0": "CC-BY-4.0",
+    "cc-by-sa-3.0": "CC-BY-SA-3.0",
+    "cc-by-sa-4.0": "CC-BY-SA-4.0",
+    "odc-by-1.0": "ODC-By-1.0",
+    "odc-by": "ODC-By-1.0",
+    "odbl-1.0": "ODbL-1.0",
+    "odbl": "ODbL-1.0",
+    "cdla-permissive-1.0": "CDLA-Permissive-1.0",
+    "cdla-permissive-2.0": "CDLA-Permissive-2.0",
+    "cdla-sharing-1.0": "CDLA-Sharing-1.0",
+    "apache-2.0": "Apache-2.0",
+    "mit": "MIT",
+    "bsd-2-clause": "BSD-2-Clause",
+    "bsd-3-clause": "BSD-3-Clause",
+    "isc": "ISC",
+    "mpl-2.0": "MPL-2.0",
+}
+
+OPEN_DATASET_LICENSES: frozenset[str] = frozenset(_DATASET_LICENSE_ALIASES.values())
+
+
+def is_open_dataset_license(signed: Any) -> bool:
+    """Return True iff signed is a ', '-separated list whose every part is in the open dataset table."""
+    if not isinstance(signed, str) or not signed.strip():
+        return False
+    parts = signed.split(", ")
+    return bool(parts) and all(p.strip().lower() in _DATASET_LICENSE_ALIASES for p in parts)
+
+
+def dataset_license_from_hf(meta: Mapping[str, Any] | None) -> tuple[str, bool]:
+    """Classify HF dataset metadata into (signed_license, is_open) before any display normalization."""
+    card: Any = None
+    raw_tags: Any = None
+    if isinstance(meta, Mapping):
+        card = meta.get("cardData")
+        raw_tags = meta.get("tags")
+
+    raw_decls: list[Any] = []
+    if isinstance(card, Mapping):
+        raw_lic = card.get("license")
+        if isinstance(raw_lic, str):
+            if raw_lic.strip():
+                raw_decls.append(raw_lic)
+        elif isinstance(raw_lic, Sequence) and not isinstance(raw_lic, (bytes, bytearray)):
+            for item in raw_lic:
+                if item is None:
+                    continue
+                if isinstance(item, str) and not item.strip():
+                    continue
+                raw_decls.append(item)
+        elif raw_lic is not None:
+            raw_decls.append(raw_lic)
+
+    if isinstance(raw_tags, Sequence) and not isinstance(raw_tags, (str, bytes, bytearray)):
+        for tag in raw_tags:
+            if isinstance(tag, str) and tag.lower().startswith("license:"):
+                val = tag.split(":", 1)[1]
+                if val.strip():
+                    raw_decls.append(val)
+
+    if isinstance(card, Mapping):
+        raw_name = card.get("license_name")
+        if isinstance(raw_name, str):
+            if raw_name.strip():
+                raw_decls.append(raw_name)
+        elif raw_name is not None:
+            raw_decls.append(raw_name)
+
+    open_names: list[str] = []
+    seen_open: set[str] = set()
+    all_open = bool(raw_decls)
+    for item in raw_decls:
+        if not isinstance(item, str):
+            all_open = False
+            break
+        canon = _DATASET_LICENSE_ALIASES.get(item.strip().lower())
+        if canon is None:
+            all_open = False
+            break
+        if canon not in seen_open:
+            seen_open.add(canon)
+            open_names.append(canon)
+
+    if all_open and open_names:
+        signed_open = ", ".join(open_names)
+        if len(signed_open) <= MAX_LICENSE_LEN:
+            return signed_open, True
+
+    display = extract_hf_license(meta)
+    if is_open_dataset_license(display):
+        wrapped = f"other ({display})"
+        if len(wrapped) > MAX_LICENSE_LEN:
+            wrapped = wrapped[:MAX_LICENSE_LEN].rstrip()
+        return wrapped, False
+    return display, False

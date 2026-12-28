@@ -24,19 +24,22 @@
   ];
 
   const state = {
-    modelsFilter: { q: "", origin: "", license: "", verified: "", hasBounty: false, live: false, fitsGb: "", sort: "added", offset: 0 },
+    modelsFilter: { q: "", origin: "", license: "", verified: "", hasBounty: false, live: false, includeSmall: false, fitsGb: "", sort: "added", offset: 0 },
+    datasetsFilter: { q: "", format: "", license: "", sort: "newest", offset: 0 },
     bountiesFilter: { q: "", status: "active", asset: "", offset: 0 },
     homeBountyTab: "",
     heroTermTab: "pull",
     homeBountySeq: 0,
     lastPathSearch: "",
     modelsSearchApplied: null,
+    datasetsSearchApplied: null,
     debounceTimer: null,
     reqSeq: 0,
     routeSeq: 0,
     lastStats: null,
     networkOpen: false,
     customRelay: "",
+    claimTeardown: null,
   };
 
   const VALID_ORIGINS = new Set([
@@ -49,7 +52,18 @@
     "nostr",
     "magnet",
   ]);
-  const VALID_SORTS = new Set(["added", "live_first", "newest", "seeders", "size_asc", "size_desc"]);
+  const VALID_SORTS = new Set(["added", "live_first", "newest", "seeders", "downloads", "size_asc", "size_desc"]);
+  const VALID_DS_FORMATS = new Set(["parquet", "arrow", "json", "csv", "text", "mixed"]);
+  const VALID_DS_SORTS = new Set(["newest", "seeders", "size_asc", "size_desc"]);
+  const DS_FORMAT_LABELS = { parquet: "Parquet", arrow: "Arrow", json: "JSON", csv: "CSV", text: "Text", mixed: "Mixed" };
+  const DS_ROWS_LABELS = {
+    "n<1K": "Under 1K", "1K<n<10K": "1K–10K", "10K<n<100K": "10K–100K", "100K<n<1M": "100K–1M",
+    "1M<n<10M": "1M–10M", "10M<n<100M": "10M–100M", "100M<n<1B": "100M–1B", "1B<n<10B": "1B–10B",
+    "10B<n<100B": "10B–100B", "100B<n<1T": "100B–1T", "n>1T": "Over 1T",
+  };
+  const stripDatasetPrefix = (r) => (String(r || "").startsWith("datasets/") ? String(r).slice(9) : String(r || ""));
+  const fmtDatasetFormat = (f) => DS_FORMAT_LABELS[String(f || "").toLowerCase()] || "Mixed";
+  const fmtDatasetRows = (r) => (r ? (DS_ROWS_LABELS[String(r)] || String(r)) + " (declared by publisher)" : "—");
   const GPU_TIERS = [8, 12, 16, 24, 32, 48, 80, 128];
 
   const CHAIN_NAMES = {
@@ -522,6 +536,7 @@
   }
 
   const modelHref = (npub, repo, rev) => "/models/" + encodeURIComponent(String(npub || "")) + "/" + String(repo || "").split("/").map(encodeURIComponent).join("/") + (rev ? "?rev=" + encodeURIComponent(String(rev)) : "");
+  const datasetHref = (npub, name, rev) => "/datasets/" + encodeURIComponent(String(npub || "")) + "/" + String(name || "").split("/").map(encodeURIComponent).join("/") + (rev ? "?rev=" + encodeURIComponent(String(rev)) : "");
   const bountyHref = (id) => "/bounties/" + encodeURIComponent(String(id || ""));
   const publisherHref = (npub) => "/publishers/" + encodeURIComponent(String(npub || ""));
 
@@ -756,22 +771,19 @@
       metaParts.push(fmtBytes(b.model_total_bytes) + (MODE === "demo" ? " sample" : ""));
     }
     if (b.model_file_count != null) metaParts.push(b.model_file_count + " files");
+    const isDataset = b.asset_type === "dataset";
     const isEscrow = b.settlement_mode === "evm_escrow_v1" && b.escrow;
     const chainLabel = isEscrow ? (b.escrow.chain_short_name || b.escrow.chain_name || pay.chain) : (pay.chain || b.chain_asset);
-    const ctaCls = b.status === "active" || b.status === "claimable" ? "btn btn-primary btn-sm" : "btn btn-sm";
+    const ctaCls = !isDataset && (b.status === "active" || b.status === "claimable") ? "btn btn-primary btn-sm" : "btn btn-sm";
+    const rowBadges = [
+      isDataset ? badge("Dataset", "info") : null,
+      ...(isEscrow ? [badge("On-Chain Escrow (EVM)", "ok"), b.escrow.public_verifier ? badge(b.escrow.verifier_badge || "Verified by ShardBee public verifiers (2 of 3)", "ok") : badge(b.escrow.quorum, "info"), b.escrow.testnet ? badge("Testnet", "warn") : null] : []),
+    ].filter(Boolean);
     return el(
       "tr", null,
       el("td", { class: "b-model-col" },
         navLink(bountyHref(b.bounty_id), b.repo || shortKey(b.bounty_id, 12, 6), "b-model-link"),
-        isEscrow
-          ? el("div", { class: "badges-row escrow-row-badges" },
-              badge("On-Chain Escrow (EVM)", "ok"),
-              b.escrow.public_verifier
-                ? badge(b.escrow.verifier_badge || "Verified by ShardBee public verifiers (2 of 3)", "ok")
-                : badge(b.escrow.quorum, "info"),
-              b.escrow.testnet ? badge("Testnet", "warn") : null
-            )
-          : null,
+        rowBadges.length ? el("div", { class: "badges-row escrow-row-badges" }, ...rowBadges) : null,
         metaParts.length ? el("span", { class: "b-model-meta", text: metaParts.join(" · ") }) : null
       ),
       el("td", { class: "pay-cell" },
@@ -786,7 +798,7 @@
         el("span", { class: "pool-runway", text: fmtPoolRunway(b) })
       ),
       el("td", null, badge(statusLabel(b.status), statusTone(b.status))),
-      el("td", { class: "text-right" }, navLink(bountyHref(b.bounty_id), bountyActionLabel(b.status), ctaCls))
+      el("td", { class: "text-right" }, navLink(bountyHref(b.bounty_id), isDataset && (b.status === "active" || b.status === "claimable") ? "Inspect →" : bountyActionLabel(b.status), ctaCls))
     );
   }
 
@@ -802,9 +814,13 @@
       m.show_smallest && m.variant_count > 1 && m.min_variant_bytes
         ? " · smallest ~" + fmtBytes(m.min_variant_bytes)
         : "";
+    const downloadsSuffix =
+      m.show_downloads && Number.isInteger(m.tracker_completed) && m.tracker_completed > 0
+        ? " · " + fmtCount(m.tracker_completed) + (m.tracker_completed === 1 ? "+ completed download" : "+ completed downloads")
+        : "";
     const statsText = (isExtV1 && m.file_count === 0
       ? licLabel + " · Magnet only · " + sizeText
-      : licLabel + " · " + m.file_count + (m.file_count === 1 ? " file · " : " files · ") + sizeText) + smallestSuffix;
+      : licLabel + " · " + m.file_count + (m.file_count === 1 ? " file · " : " files · ") + sizeText) + smallestSuffix + downloadsSuffix;
     const age = serverTime && m.added_at ? fmtRelativeAge(m.added_at, serverTime) : "";
     const summaryText = typeof m.summary === "string" ? m.summary.trim() : "";
     const hasSummary = Boolean(summaryText);
@@ -838,11 +854,12 @@
       verDescEl = el("span", { id: verDescId, class: "sr-only", text: verDesc });
     }
     const pubHref = publisherHref(m.npub);
+    const pubClaim = m.publisher_domain || m.publisher_nip05;
     let pubLink;
     if (m.publisher_official) {
       pubLink = navLink(pubHref, "ShardBee ✓", "pub-official");
-    } else if (m.publisher_domain) {
-      const dom = String(m.publisher_domain);
+    } else if (pubClaim) {
+      const dom = String(pubClaim);
       if (dom.length > 32) {
         pubLink = navLink(pubHref, shortKey(m.npub, 8, 4), "mono");
         if (typeof pubLink.setAttribute === "function") pubLink.setAttribute("title", dom);
@@ -1010,7 +1027,7 @@
           el("code", { class: "mono", text: FEED_URL }),
           copyBtn("Copy feed address", FEED_URL, "btn btn-sm")
         ),
-        el("p", { class: "muted", text: "For developers: add ?q=gguf, ?origin=huggingface, ?limit=50 or ?max_gb=100. max_gb=0 removes the size limit and includes releases with unknown or unchecked sizes." })
+        el("p", { class: "muted", text: "For developers: add ?q=gguf, ?origin=huggingface, ?limit=50 or ?max_gb=100. max_gb=0 removes the upper size limit and includes releases with unknown or unchecked sizes; live feeds still exclude known sizes of 1 MiB or less." })
       )
     );
   }
@@ -1147,6 +1164,7 @@
         summaryLabel: "Claim command",
         cmdLabel: "Terminal 3 — prepare your claim",
         cmd: rawClaim,
+        claimLink: MODE !== "demo",
         note: null,
         devDetails: null,
         final: true,
@@ -1211,6 +1229,7 @@
           el("h3", { text: st.title }),
           el("p", { text: st.desc }),
           st.note ? el("div", { class: "banner banner-info", text: st.note }) : null,
+          st.claimLink ? el("p", { class: "claim-cta-line" }, navLink("/claim", "Claim your earnings →", "btn btn-sm")) : null,
           st.cmd ? codeSnippet(st.cmdLabel, st.cmd) : null,
           st.devDetails
             ? el("details", { class: "dev-details" },
@@ -1262,7 +1281,7 @@
     const isBareModels = url.pathname === "/models" && !url.search;
     if (nextPathSearch === curPathSearch) {
       const f = state.modelsFilter;
-      if (isBareModels && (f.offset > 0 || f.license || f.verified || f.hasBounty)) {
+      if (isBareModels && (f.offset > 0 || f.license || f.verified || f.hasBounty || f.includeSmall)) {
         state.modelsSearchApplied = null;
         renderRoute();
         return;
@@ -1275,6 +1294,7 @@
       return;
     }
     if (url.pathname === "/models") state.modelsSearchApplied = null;
+    if (url.pathname === "/datasets") state.datasetsSearchApplied = null;
     window.history.pushState({}, "", nextPathSearch + nextHash);
     renderRoute();
   }
@@ -1417,6 +1437,7 @@
       { class: "kpi-strip stat-tiles", "aria-label": "Catalog overview metrics", "aria-busy": "true" },
       ...renderKpiSkeleton()
     );
+    const datasetsHomeLine = el("p", { class: "hero-note" }, navLink("/datasets", "Browse datasets →"));
 
     const latestHost = el("div", { "aria-busy": "true" }, renderLatestSkeleton(5));
     const latestSection = el("section", { class: "section-block section-block-first" },
@@ -1541,6 +1562,7 @@
       loadingStatusEl,
       heroSection,
       kpiSection,
+      datasetsHomeLine,
       latestSection,
       featuredSection,
     ];
@@ -1568,7 +1590,7 @@
           el("div", { class: "section-head" },
             el("div", null,
               el("div", { class: "eyebrow eyebrow-amber" }, el("span", { class: "eyebrow-bar" }), "LIVE SEEDING BOUNTIES"),
-              el("h2", { class: "section-title", text: "Pick a model to seed." })
+              el("h2", { class: "section-title", text: "Pick a release to seed." })
             )
           ),
           renderSectionError((err && err.message) || "Failed to load bounties.", () => mountHomeBounties(stats, myStatsId))
@@ -1581,10 +1603,10 @@
       const bountyTableHost = el("div", null);
       const tabsHost = el("div", { class: "seg-tabs", role: "tablist", "aria-label": "Filter bounties" });
       const tabDefs = [
-        ["", "All", stats.bounties || 0],
-        ["active", "Open", stats.open_bounties != null ? stats.open_bounties : stats.active_bounties],
-        ["full", "Full", stats.full_bounties || 0],
-        ["settled", "Paid out", stats.settled_bounties || 0],
+        ["", "All", stats.all_bounties != null ? stats.all_bounties : (stats.bounties || 0)],
+        ["active", "Open", stats.all_open_bounties != null ? stats.all_open_bounties : (stats.open_bounties != null ? stats.open_bounties : stats.active_bounties)],
+        ["full", "Full", stats.all_full_bounties != null ? stats.all_full_bounties : (stats.full_bounties || 0)],
+        ["settled", "Paid out", stats.all_settled_bounties != null ? stats.all_settled_bounties : (stats.settled_bounties || 0)],
       ];
 
       function paintHomeBountyTabs() {
@@ -1617,7 +1639,7 @@
         }
         bountyTableHost.append(
           el("div", { class: "table-panel" },
-            makeTable(["Model", "Pays (per seeder)", "Chain", "Slots", "Pool", "Status", ""], shown.map(renderBountyRow)),
+            makeTable(["Release", "Pays (per seeder)", "Chain", "Slots", "Pool", "Status", ""], shown.map(renderBountyRow)),
             el("div", { class: "table-foot" },
               el("span", { text: "Showing " + shown.length + " of " + total + (MODE === "demo" ? " · synthetic demo offers (illustrative)" : " · live indexed offers") }),
               navLink("/bounties", "View all bounties →")
@@ -1648,7 +1670,7 @@
         el("div", { class: "section-head" },
           el("div", null,
             el("div", { class: "eyebrow eyebrow-amber" }, el("span", { class: "eyebrow-bar" }), "LIVE SEEDING BOUNTIES"),
-            el("h2", { class: "section-title", text: "Pick a model to seed." }),
+            el("h2", { class: "section-title", text: "Pick a release to seed." }),
             el("p", { class: "section-sub", text: "Compare rewards, payout chains, open slots, and original pool runway before you enroll." })
           ),
           tabsHost
@@ -1683,6 +1705,11 @@
       updateNetworkToggleLabel();
 
       const hasModels = Number(stats.models) > 0;
+      const dsCount = Number(stats.datasets) || 0;
+      clear(datasetsHomeLine);
+      if (dsCount === 1) datasetsHomeLine.append("1 dataset · ", navLink("/datasets", "Browse datasets →"));
+      else if (dsCount > 1) datasetsHomeLine.append(dsCount + " datasets · ", navLink("/datasets", "Browse datasets →"));
+      else datasetsHomeLine.append(navLink("/datasets", "Browse datasets →"));
       const searchPlaceholder = hasModels
         ? "Search " + stats.models + " models — Qwen, Mistral, DeepSeek, GGUF..."
         : genericPlaceholder;
@@ -1771,7 +1798,7 @@
         )
       );
 
-      if (stats.bounties > 0) {
+      if ((stats.all_bounties != null ? stats.all_bounties : stats.bounties) > 0) {
         await mountHomeBounties(stats, myId);
       } else if (bountiesSectionEl) {
         main.removeChild(bountiesSectionEl);
@@ -1985,7 +2012,7 @@
             el("summary", { text: "Details for developers" }),
             el("div", { class: "dev-details-body" },
               el("p", {
-                text: "Publishes a Kind 33003 manifest with d=<repo>@<rev>, Kind 33004 refs when applicable (explicit historical Hugging Face imports can omit refs), and a Kind 2003 NIP-35 torrent. ShardBee accepts .safetensors, .gguf and .basalt weights, and .npz files containing only numeric arrays. When publishing or importing from Hugging Face, ShardBee checks the file structure. External torrent listings can describe files whose contents ShardBee hasn't inspected. These checks don't tell you whether a model is safe or good. Executable and pickle files are excluded.",
+                text: "Publishes a Kind 33003 manifest with d=<repo>@<rev>, Kind 33004 refs when applicable (explicit historical Hugging Face imports can omit refs), and a Kind 2003 NIP-35 torrent. ShardBee accepts .safetensors (including .st), .gguf and .basalt weights, and .npz files containing only numeric arrays. When publishing or importing from Hugging Face, ShardBee checks the file structure. External torrent listings can describe files whose contents ShardBee hasn't inspected. These checks don't tell you whether a model is safe or good. Executable and pickle files are excluded.",
               })
             )
           )
@@ -2037,6 +2064,9 @@
               }),
               el("p", {
                 text: "ShardBee checks your domain in the background. When your public profile and your website agree, your models show ✓ example.org. This confirms the link between the domain and your publisher ID. It doesn't tell anyone whether a model is safe or good.",
+              }),
+              el("p", {
+                text: "To use a named address such as alice@example.org, list the same pubkey value under alice in nostr.json. In the profile command above, use --nip05 alice@example.org. Sign with the same key you use for your models. Once the catalog confirms that the address and publisher ID match, the badge shows ✓ alice@example.org.",
               })
             )
           : el("article", { class: "earn-step" },
@@ -2073,6 +2103,7 @@
     f.verified = "";
     f.hasBounty = false;
     f.live = false;
+    f.includeSmall = false;
     f.fitsGb = "";
     f.sort = "added";
     f.offset = 0;
@@ -2084,6 +2115,8 @@
     if (VALID_SORTS.has(rawSort)) f.sort = rawSort;
     const rawLive = (params.get("live") || "").trim().toLowerCase();
     if (rawLive === "true" || rawLive === "1") f.live = true;
+    const rawSmall = (params.get("include_small") || "").trim().toLowerCase();
+    if (rawSmall === "true" || rawSmall === "1" || rawSmall === "yes") f.includeSmall = true;
     const rawFits = (params.get("fits_gb") || "").trim();
     if (/^[1-9]\d{0,3}$/.test(rawFits) && Number(rawFits) <= 1024) f.fitsGb = rawFits;
   }
@@ -2095,6 +2128,7 @@
     if (f.origin && VALID_ORIGINS.has(f.origin)) qs.set("origin", f.origin);
     if (f.sort && VALID_SORTS.has(f.sort) && f.sort !== "added") qs.set("sort", f.sort);
     if (f.live) qs.set("live", "true");
+    if (f.includeSmall) qs.set("include_small", "true");
     if (f.fitsGb) qs.set("fits_gb", f.fitsGb);
     const searchStr = qs.toString() ? "?" + qs.toString() : "";
     const next = "/models" + searchStr;
@@ -2130,6 +2164,7 @@
     const licSel = makeSelect("License", [["", "All licenses"]], f.license, (v) => { f.license = v; f.offset = 0; refreshModels(); });
     const bountyChk = el("input", { type: "checkbox", checked: f.hasBounty });
     const liveChk = el("input", { type: "checkbox", checked: f.live });
+    const smallChk = el("input", { type: "checkbox", checked: f.includeSmall });
 
     function syncFitsCaveat() {
       clear(fitsNoteWrap);
@@ -2155,6 +2190,7 @@
       if (f.verified) qs.set("verified", f.verified);
       if (f.hasBounty) qs.set("has_bounty", "true");
       if (f.live) qs.set("live", "true");
+      if (f.includeSmall) qs.set("include_small", "true");
       if (f.fitsGb) qs.set("fits_gb", f.fitsGb);
       if (f.sort) qs.set("sort", f.sort);
       let data;
@@ -2168,7 +2204,8 @@
       }
       if (seq !== state.reqSeq) return;
       countBadge.textContent = data.total + " models";
-      const lics = (data.facets && data.facets.licenses) || [];
+      const rawLics = (data.facets && data.facets.licenses) || [];
+      const lics = f.license && !rawLics.includes(f.license) ? rawLics.concat([f.license]) : rawLics;
       const licKey = lics.join("\0");
       if (licKey !== lastLicKey) {
         lastLicKey = licKey;
@@ -2178,9 +2215,10 @@
       }
       clear(resultsWrap);
       const showSmallest = Boolean(f.fitsGb);
+      const showDownloads = f.sort === "downloads";
       resultsWrap.append(
         data.items.length
-          ? el("div", { class: "grid-3" }, ...data.items.map((m) => { m.show_smallest = showSmallest; return renderModelCard(m, data.server_time); }))
+          ? el("div", { class: "grid-3" }, ...data.items.map((m) => { m.show_smallest = showSmallest; m.show_downloads = showDownloads; return renderModelCard(m, data.server_time); }))
           : el("div", { class: "card" }, el("p", { class: "muted", text: "No models matched the selected filters." })),
         makePager(f.offset, data.items.length, data.total, (off) => { f.offset = off; refreshModels(); })
       );
@@ -2193,6 +2231,7 @@
     });
     bountyChk.addEventListener("change", () => { f.hasBounty = bountyChk.checked; f.offset = 0; refreshModels(); });
     liveChk.addEventListener("change", () => { f.live = liveChk.checked; f.offset = 0; refreshModels(); });
+    smallChk.addEventListener("change", () => { f.includeSmall = smallChk.checked; f.offset = 0; refreshModels(); });
 
     clear(main);
     const modelsNodes = [
@@ -2225,11 +2264,13 @@
           ["live_first", "Live seeders first"],
           ["newest", "Recently updated"],
           ["seeders", "Most seeders"],
+          ["downloads", "Most downloaded"],
           ["size_asc", "Smallest first"],
           ["size_desc", "Largest first"],
         ], f.sort, (v) => { f.sort = v; f.offset = 0; refreshModels(); }),
         el("label", { class: "check-inline" }, liveChk, "Live seeders only"),
-        el("label", { class: "check-inline" }, bountyChk, "Has live bounty")
+        el("label", { class: "check-inline" }, bountyChk, "Has live bounty"),
+        el("label", { class: "check-inline" }, smallChk, "Include small releases (1 MiB or less)")
       ),
       fitsNoteWrap,
       resultsWrap,
@@ -2528,8 +2569,8 @@
         el("strong", { text: "Publisher: " }),
         m.publisher_official
           ? navLink(publisherHref(m.npub), "✓ ShardBee (official) · shardbee.com", "pub-official")
-          : m.publisher_domain
-            ? navLink(publisherHref(m.npub), "✓ " + String(m.publisher_domain), "pub-nip05")
+          : (m.publisher_domain || m.publisher_nip05)
+            ? navLink(publisherHref(m.npub), "✓ " + String(m.publisher_domain || m.publisher_nip05), "pub-nip05")
             : navLink(publisherHref(m.npub), shortKey(m.npub, 10, 4), "mono")
       ),
     ];
@@ -2619,6 +2660,157 @@
     main.append(...nodes.filter(Boolean));
   }
 
+  function renderDatasetPubBadges(pub) {
+    const p = pub || { label: "Independent publisher", independent: true, domain: null };
+    const mainBadge = !p.independent && p.label === "ShardBee (official)"
+      ? el("span", { class: "badge badge-origin badge-origin-official" }, cloneSeal("tpl-verified-check"), el("span", { text: p.label }))
+      : (!p.independent && p.label === "Trusted crawler" ? badge("Trusted crawler", "ok") : badge("Independent publisher", "muted"));
+    return p.domain ? [mainBadge, badge(String(p.domain), "info")] : [mainBadge];
+  }
+
+  function renderDatasetCard(d) {
+    const pub = d.publisher || { label: "Independent publisher", independent: true, domain: null };
+    const licLabel = fmtLicense(d.license), fmtLabel = fmtDatasetFormat(d.format);
+    const pubMeta = pub.domain ? pub.label + " · " + pub.domain : pub.label;
+    return el("article", { class: "model-card model-card-no-summary" },
+      el("div", { class: "badges-row" }, ...renderDatasetPubBadges(pub), d.torrent_checked ? badge("Torrent checked", "ok") : null, badge(fmtLabel, "info")),
+      el("div", null,
+        navLink(datasetHref(d.npub, d.name), d.name, "model-card-title"),
+        el("div", { class: "model-card-meta" },
+          el("span", { class: "model-card-stats", text: "Rows: " + fmtDatasetRows(d.rows_declared) + " · Format: " + fmtLabel + " · Size: " + fmtBytes(d.total_bytes) }),
+          el("span", { class: "model-card-stats license-meta", title: licLabel, text: "License: " + licLabel + " · Seeders: " + (d.seeders_known ? String(d.seeders) : "—") })
+        )
+      ),
+      el("div", { class: "model-card-foot" }, el("div", { class: "model-card-meta" }, el("span", { class: "model-card-pub mono" }, navLink(publisherHref(d.npub), shortKey(d.npub, 8, 4), "mono"), " · ", pubMeta)))
+    );
+  }
+
+  function readDatasetsUrlParams(f) {
+    const params = new URLSearchParams(window.location.search);
+    f.q = (params.get("q") || "").slice(0, 200);
+    const rawFmt = (params.get("format") || "").trim().toLowerCase();
+    f.format = VALID_DS_FORMATS.has(rawFmt) ? rawFmt : "";
+    f.license = (params.get("license") || "").trim().slice(0, 128);
+    const rawSort = (params.get("sort") || "").trim().toLowerCase();
+    f.sort = VALID_DS_SORTS.has(rawSort) ? rawSort : "newest";
+    f.offset = 0;
+  }
+
+  function syncDatasetsUrl(f) {
+    const qs = new URLSearchParams();
+    if (f.q.trim()) qs.set("q", f.q.trim());
+    if (f.format && VALID_DS_FORMATS.has(f.format)) qs.set("format", f.format);
+    if (f.license) qs.set("license", f.license);
+    if (f.sort && VALID_DS_SORTS.has(f.sort) && f.sort !== "newest") qs.set("sort", f.sort);
+    const searchStr = qs.toString() ? "?" + qs.toString() : "";
+    const next = "/datasets" + searchStr;
+    if (next !== window.location.pathname + window.location.search) { window.history.replaceState({}, "", next); state.lastPathSearch = next; }
+    state.datasetsSearchApplied = searchStr;
+  }
+
+  async function renderDatasets() {
+    setActiveNav("datasets");
+    document.title = "Datasets | ShardBee";
+    const f = state.datasetsFilter, curSearch = window.location.search || "";
+    if (state.datasetsSearchApplied === null || curSearch !== state.datasetsSearchApplied) { readDatasetsUrlParams(f); state.datasetsSearchApplied = curSearch; }
+    const countBadge = badge("…"), resultsWrap = el("div", null);
+    const qInput = el("input", { type: "search", class: "input input-wide", placeholder: "Search datasets by name or license", value: f.q });
+    const licOpts = [["", "All licenses"], ["open", "Open licenses"], ["contested", "Other licenses"]];
+    if (f.license && !["open", "contested"].includes(f.license)) licOpts.push([f.license, fmtLicense(f.license)]);
+
+    async function refreshDatasets() {
+      syncDatasetsUrl(f);
+      const seq = ++state.reqSeq, trimmedQ = f.q.trim();
+      const qs = new URLSearchParams({ limit: String(PAGE_SIZE), offset: String(f.offset) });
+      if (trimmedQ) qs.set("q", trimmedQ);
+      if (f.format) qs.set("format", f.format);
+      if (f.license) qs.set("license", f.license);
+      if (f.sort) qs.set("sort", f.sort);
+      let data;
+      try { data = await apiGet("/api/v1/datasets?" + qs.toString()); } catch (err) {
+        if (seq !== state.reqSeq) return;
+        clear(resultsWrap);
+        resultsWrap.append(el("div", { class: "card" }, el("p", { class: "muted", text: (err && err.message) || "Failed to load datasets" })));
+        return;
+      }
+      if (seq !== state.reqSeq) return;
+      countBadge.textContent = data.total + (data.total === 1 ? " dataset" : " datasets");
+      clear(resultsWrap);
+      resultsWrap.append(
+        data.items.length
+          ? el("div", { class: "grid-3" }, ...data.items.map(renderDatasetCard))
+          : el("div", { class: "card" }, el("p", { class: "muted", text: (trimmedQ || f.format || f.license) ? "No datasets match your search." : "No datasets yet." })),
+        makePager(f.offset, data.items.length, data.total, (off) => { f.offset = off; refreshDatasets(); })
+      );
+    }
+
+    qInput.addEventListener("input", () => { f.q = qInput.value; f.offset = 0; if (state.debounceTimer) clearTimeout(state.debounceTimer); state.debounceTimer = setTimeout(refreshDatasets, 220); });
+    clear(main);
+    main.append(
+      el("div", { class: "section-head" }, el("div", null, el("h1", { class: "section-title", text: "Datasets" }), el("p", { class: "section-sub", text: "Data for training and testing AI, shared over BitTorrent. Each release is signed by its publisher." })), countBadge),
+      el("div", { class: "toolbar" },
+        qInput,
+        makeSelect("Format", [["", "All formats"], ["parquet", "Parquet"], ["arrow", "Arrow"], ["json", "JSON"], ["csv", "CSV"], ["text", "Text"], ["mixed", "Mixed"]], f.format, (v) => { f.format = v; f.offset = 0; refreshDatasets(); }),
+        makeSelect("License", licOpts, f.license, (v) => { f.license = v; f.offset = 0; refreshDatasets(); }),
+        makeSelect("Sort", [["newest", "Newest"], ["seeders", "Most seeders"], ["size_asc", "Smallest"], ["size_desc", "Largest"]], f.sort, (v) => { f.sort = v; f.offset = 0; refreshDatasets(); })
+      ),
+      resultsWrap
+    );
+    await refreshDatasets();
+  }
+
+  async function renderDatasetDetail(npub, name) {
+    setActiveNav("datasets");
+    const seq = ++state.reqSeq, rev = new URLSearchParams(window.location.search).get("rev");
+    const apiPath = "/api/v1/datasets/" + encodeURIComponent(npub) + "/" + String(name || "").split("/").map(encodeURIComponent).join("/") + (rev ? "?rev=" + encodeURIComponent(rev) : "");
+    let d;
+    try { d = await apiGet(apiPath); } catch (err) {
+      if (seq !== state.reqSeq) return;
+      return renderError((err && err.status) || 404, (err && err.status === 404) ? "Dataset not found" : ((err && err.message) || "Dataset not found"));
+    }
+    if (seq !== state.reqSeq) return;
+    document.title = d.name + " dataset | ShardBee";
+    const isDemo = MODE === "demo" || d.mode === "demo";
+    const pub = d.publisher || { label: "Independent publisher", independent: true, domain: null };
+    const licLabel = fmtLicense(d.license), fmtLabel = fmtDatasetFormat(d.format);
+    const revOpts = (d.revisions || []).map((r) => [r.revision, shortKey(r.revision, 10, 4) + (r.is_main ? " (main)" : "") + " · " + fmtDate(r.created_at)]);
+    const notices = [];
+    if (pub.independent) notices.push(el("div", { class: "banner banner-info", text: "Published by an independent publisher. ShardBee doesn't seed or fund this dataset." }));
+    if (d.swarm_status === "no_peers") notices.push(el("div", { class: "banner banner-warn", text: "The trackers we checked reported no seeders. Your torrent app may have trouble downloading this dataset." }));
+    const sk = d.files_not_included || { files: 0, bytes: 0 };
+    if (sk.files > 0) {
+      notices.push(el("div", { class: "banner banner-info", text: "The publisher's signed release says " + (sk.files === 1 ? "1 file is" : sk.files + " files are") + " not included (" + fmtBytes(sk.bytes) + "). ShardBee doesn't accept some file types, empty data files, or oversized documentation and configuration files." }));
+    }
+    const ctaNodes = isDemo
+      ? [el("button", { type: "button", class: "btn btn-primary btn-lg", disabled: true, text: "Open magnet link" }), d.torrent_url ? el("button", { type: "button", class: "btn btn-lg", disabled: true, text: "Download .torrent" }) : null]
+      : [d.magnet ? el("a", { href: d.magnet, class: "btn btn-primary btn-lg", text: "Open magnet link" }) : null, d.torrent_url ? el("a", { href: d.torrent_url, class: "btn btn-lg", download: "", text: "Download .torrent" }) : null, d.magnet ? copyBtn("Copy magnet link", d.magnet, "btn btn-ghost") : null];
+    const pubText = pub.domain ? pub.label + " · " + pub.domain : pub.label;
+    const nodes = [
+      el("nav", { class: "breadcrumb", "aria-label": "Breadcrumb" }, navLink("/datasets", "Datasets"), el("span", { text: "/" }), el("span", { text: d.name })),
+      el("section", { class: "card" },
+        el("div", { class: "card-header" }, el("h1", { class: "section-title", text: d.name }), revOpts.length > 1 ? makeSelect("Revision", revOpts, d.revision, (v) => navigate(datasetHref(d.npub, d.name, v))) : null),
+        el("div", { class: "badges-row" }, ...renderDatasetPubBadges(pub), d.torrent_checked ? badge("Torrent checked", "ok") : null, badge(fmtLabel, "info"), el("span", { class: "badge badge-license", title: licLabel, text: licLabel })),
+        d.summary ? el("p", { class: "action-lead", text: d.summary }) : null,
+        el("div", { class: "facts-row" },
+          el("span", null, el("strong", { text: "Rows: " }), fmtDatasetRows(d.rows_declared)),
+          el("span", null, el("strong", { text: "Format: " }), fmtLabel),
+          el("span", null, el("strong", { text: "Size: " }), fmtBytes(d.total_bytes)),
+          el("span", { class: "license-meta", title: licLabel }, el("strong", { text: "License: " }), licLabel),
+          el("span", null, el("strong", { text: "Seeders: " }), d.seeders_known ? String(d.seeders) : "—"),
+          el("span", null, el("strong", { text: "Publisher: " }), navLink(publisherHref(d.npub), shortKey(d.npub, 10, 4), "mono"), " · ", pubText)
+        )
+      ),
+      ...notices,
+      el("section", { class: "card action-card-primary" }, el("div", { class: "card-header" }, el("h2", { class: "card-title", text: "Download over BitTorrent" }), isDemo ? badge("Sample data — no live swarm", "warn") : null), el("div", { class: "dl-cta-row" }, ...ctaNodes.filter(Boolean))),
+      el("section", { class: "card" }, el("div", { class: "card-header" }, el("h2", { class: "card-title", text: "Download with ShardBee" })), codeSnippet("Download with ShardBee", d.pull_command || "")),
+      d.load_snippet ? el("section", { class: "card" }, el("div", { class: "card-header" }, el("h2", { class: "card-title", text: "Load in Python" })), el("p", { class: "subtle", text: "After downloading, use the folder that the command prints." }), codeSnippet("Load in Python", d.load_snippet)) : null,
+      el("section", { class: "card" }, el("div", { class: "card-header" }, el("h2", { class: "card-title", text: "Files (" + d.file_count + ")" })), makeTable(["File Name", "Type", "Size"], (d.files || []).map((fi) => el("tr", null, el("td", { class: "mono", text: fi.path }), el("td", null, badge(fi.role)), el("td", { class: "mono", text: fmtBytes(fi.size) }))))),
+      el("section", { class: "card" }, el("div", { class: "card-header" }, el("h2", { class: "card-title", text: "Revisions" })), makeTable(["Revision", "Published", "Status"], (d.revisions || []).map((r) => el("tr", null, el("td", null, navLink(datasetHref(d.npub, d.name, r.revision), shortKey(r.revision, 12, 6) + (r.is_main ? " (main)" : ""), "mono")), el("td", { class: "mono", text: fmtDate(r.created_at) }), el("td", null, r.torrent_checked ? badge("Torrent checked", "ok") : badge("Publisher signed", "warn")))))),
+    ];
+    clear(main);
+    main.append(...nodes.filter(Boolean));
+  }
+
   async function renderBounties() {
     setActiveNav("bounties");
     document.title = "Seeding Bounties — Earn USDT & USDC | ShardBee";
@@ -2658,10 +2850,10 @@
 
       clear(tabsHost);
       [
-        ["", "All", stats.bounties],
-        ["active", "Open", stats.open_bounties != null ? stats.open_bounties : stats.active_bounties],
-        ["full", "Full", stats.full_bounties || 0],
-        ["settled", "Paid out", stats.settled_bounties || 0],
+        ["", "All", stats.all_bounties != null ? stats.all_bounties : stats.bounties],
+        ["active", "Open", stats.all_open_bounties != null ? stats.all_open_bounties : (stats.open_bounties != null ? stats.open_bounties : stats.active_bounties)],
+        ["full", "Full", stats.all_full_bounties != null ? stats.all_full_bounties : (stats.full_bounties || 0)],
+        ["settled", "Paid out", stats.all_settled_bounties != null ? stats.all_settled_bounties : (stats.settled_bounties || 0)],
       ].forEach(([val, lbl, cnt]) => {
         tabsHost.appendChild(
           el("button", {
@@ -2680,7 +2872,11 @@
         el("div", { class: "card" }, el("div", { class: "kpi-label", text: "Live payout pools (filtered)" }), renderPoolLedger(totals.active_budgets, "No live pools matching filter")),
         MODE === "demo"
           ? el("div", { class: "card" }, el("div", { class: "kpi-label", text: "Paid out (sponsor receipts)" }), renderPoolLedger(totals.settled_totals, "No receipts matching filter"))
-          : el("div", { class: "card" }, el("div", { class: "kpi-label", text: "How you get paid" }), el("p", { class: "subtle", text: "From a public payment contract on Base, Arbitrum One or Polygon PoS. You prepare and submit your own claim." }))
+          : el("div", { class: "card" },
+              el("div", { class: "kpi-label", text: "How you get paid" }),
+              el("p", { class: "subtle", text: "From a public payment contract on Base, Arbitrum One or Polygon PoS. You prepare and submit your own claim." }),
+              el("p", { class: "claim-cta-line" }, navLink("/claim", "Claim your earnings →", "btn btn-sm"))
+            )
       );
 
       clear(resultsWrap);
@@ -2706,7 +2902,7 @@
       } else {
         resultsWrap.append(
           el("div", { class: "table-panel" },
-            makeTable(["Model", "Pays (per seeder)", "Chain", "Slots", "Pool", "Status", ""], data.items.map(renderBountyRow)),
+            makeTable(["Release", "Pays (per seeder)", "Chain", "Slots", "Pool", "Status", ""], data.items.map(renderBountyRow)),
             el("div", { class: "table-foot" },
               el("span", {
                 text: MODE === "demo"
@@ -2912,9 +3108,13 @@
 
     const isEscrow = b.settlement_mode === "evm_escrow_v1" && b.escrow;
     const isInactive = ["settled", "exhausted", "closed", "expired", "claimable"].includes(b.status);
+    const isDataset = b.asset_type === "dataset";
     const hasModel = Boolean(b.model_npub && b.model_repo);
+    const targetHref = hasModel
+      ? (isDataset ? datasetHref(b.model_npub, stripDatasetPrefix(b.model_repo), b.revision) : modelHref(b.model_npub, b.model_repo, b.revision))
+      : null;
     const targetModelNode = hasModel
-      ? navLink(modelHref(b.model_npub, b.model_repo, b.revision), b.model_repo)
+      ? navLink(targetHref, isDataset ? stripDatasetPrefix(b.model_repo) : b.model_repo)
       : el("span", { class: "muted", text: "Target manifest not indexed yet" + (b.repo ? " (" + b.repo + ")" : "") });
 
     const slotsMetricBox = isInactive
@@ -2942,8 +3142,8 @@
     );
 
     const heroKvRows = [
-      ["Target Model", targetModelNode],
-      ["Model Size & License", hasModel && b.model_total_bytes != null ? fmtBytes(b.model_total_bytes) + (MODE === "demo" ? " sample" : "") + " · " + (b.model_file_count || 0) + " files" + (b.model_license ? " · " + fmtLicense(b.model_license) : "") : "Target manifest not indexed yet", false],
+      [isDataset ? "Target Dataset" : "Target Model", targetModelNode],
+      [isDataset ? "Dataset Size & License" : "Model Size & License", hasModel && b.model_total_bytes != null ? fmtBytes(b.model_total_bytes) + (MODE === "demo" ? " sample" : "") + " · " + (b.model_file_count || 0) + " files" + (b.model_license ? " · " + fmtLicense(b.model_license) : "") : "Target manifest not indexed yet", false],
       ["Checks", "Every " + fmtEpoch(b.epoch_length_s) + " · answer within " + b.challenge_deadline_s + "s", false],
       ["Active Window", fmtDate(b.start_at) + " → " + fmtDate(b.end_at), false],
     ];
@@ -3059,9 +3259,10 @@
             badge(b.escrow.chain_name, "info")
           ),
           makeKv(escrowKv),
+          MODE !== "demo" && !isDataset ? el("p", { class: "claim-cta-line" }, navLink("/claim", "Claim your earnings →", "btn btn-sm")) : null,
           reclaimSection,
           b.verify_funding_command ? codeSnippet("Check the bounty is funded before you start", b.verify_funding_command) : null,
-          b.claim_command ? codeSnippet("Prepare your claim", b.claim_command) : null,
+          b.claim_command && !isDataset ? codeSnippet("Prepare your claim", b.claim_command) : null,
           el("details", { class: "dev-details" },
             el("summary", { text: "Details for developers" }),
             el("div", { class: "dev-details-body" }, makeKv(escrowDevKv))
@@ -3070,7 +3271,19 @@
       );
     }
 
-    if (!isInactive) {
+    if (isDataset) {
+      const pullCmd = b.pull_command || (hasModel ? APP_NAME + " pull " + shQuote(b.model_npub + "/" + b.model_repo) + " --revision " + shQuote(b.revision) : null);
+      detailNodes.push(
+        el("section", { class: "card" },
+          el("div", { class: "card-header" },
+            el("h2", { class: "section-title", text: "Download with ShardBee" }),
+            hasModel ? navLink(targetHref, "View dataset", "btn btn-sm") : null
+          ),
+          pullCmd ? codeSnippet("Download with ShardBee", pullCmd) : null,
+          el("p", { class: "muted", text: "Earning on datasets from your own computer isn't available yet. You can still download this dataset with the command above." })
+        )
+      );
+    } else if (!isInactive) {
       detailNodes.push(
         el("section", { class: "section-block" },
           el("div", { class: "section-head" },
@@ -3079,7 +3292,7 @@
               el("h2", { class: "section-title", text: "How to earn this bounty" }),
               el("p", { class: "section-sub", text: b.illustrative ? "Commands below are pre-filled for this synthetic demo offer." : "Commands below are pre-filled with this bounty's ID and target model — built-in relays are used automatically." })
             ),
-            hasModel ? navLink(modelHref(b.model_npub, b.model_repo, b.revision), "Open Model Page →", "btn btn-sm") : null
+            hasModel ? navLink(targetHref, "Open Model Page →", "btn btn-sm") : null
           ),
           renderEarnWalkthrough2x2(b)
         )
@@ -3137,11 +3350,11 @@
 
     const ident = p.identity || { status: "independent", label: "Independent publisher", domain: null, note: p.identity_note };
     const isOfficial = ident.status === "official";
-    const isNip05 = !isOfficial && ident.status === "nip05" && Boolean(ident.domain);
+    const isNip05 = !isOfficial && ident.status === "nip05" && Boolean(ident.label);
     document.title = isOfficial
       ? "ShardBee (official) — Publisher"
       : isNip05
-        ? String(ident.domain) + " — Publisher | ShardBee"
+        ? String(ident.label) + " — Publisher | ShardBee"
         : "Publisher " + String(p.npub || "").slice(0, 16) + "... | ShardBee";
     const headingBadges = el("div", { class: "badges-row" },
       isOfficial
@@ -3152,7 +3365,7 @@
         : isNip05
           ? el("span", { class: "badge badge-origin badge-origin-nip05" },
               cloneSeal("tpl-verified-check"),
-              el("span", { text: String(ident.domain) })
+              el("span", { text: String(ident.label) })
             )
           : badge(ident.label || "Independent publisher", "muted"),
       isOfficial && ident.domain ? el("span", { class: "subtle mono", text: ident.domain }) : null,
@@ -3160,7 +3373,7 @@
     );
 
     clear(main);
-    main.append(
+    main.append(...[
       el(
         "nav",
         { class: "breadcrumb", "aria-label": "Breadcrumb" },
@@ -3170,7 +3383,7 @@
           text: isOfficial
             ? "ShardBee (official)"
             : isNip05
-              ? String(ident.domain)
+              ? String(ident.label)
               : shortKey(p.npub, 12, 6),
         })
       ),
@@ -3181,19 +3394,25 @@
         ),
         el("div", { class: "snippet-head" }, el("code", { class: "mono", text: p.npub }), copyBtn("Copy publisher ID", p.npub)),
         el("div", { class: "banner banner-info", text: ident.note || p.identity_note }),
-        el("p", { class: "subtle", text: p.model_count + " Open-Weight models (" + p.verified_model_count + " with checked torrents) · " + p.bounty_count + " seeding bounties (" + p.active_bounty_count + " live)" })
+        el("p", { class: "subtle", text: p.model_count + " Open-Weight models (" + p.verified_model_count + " with checked torrents)" + (p.dataset_count ? " · " + p.dataset_count + (p.dataset_count === 1 ? " dataset" : " datasets") : "") + " · " + p.bounty_count + " seeding bounties (" + p.active_bounty_count + " live)" })
       ),
       el("div", { class: "section-head" }, el("h2", { class: "section-title", text: "Published Models" })),
       p.models.length
         ? el("div", { class: "grid-3" }, ...p.models.map((m) => renderModelCard(m, p.server_time)))
         : el("div", { class: "card" }, el("p", { class: "muted", text: "No models published by this key." })),
+      p.datasets && p.datasets.length
+        ? el("div", { class: "section-head" }, el("h2", { class: "section-title", text: "Published Datasets" }))
+        : null,
+      p.datasets && p.datasets.length
+        ? el("div", { class: "grid-3" }, ...p.datasets.map(renderDatasetCard))
+        : null,
       el("section", { class: "card" },
         el("div", { class: "card-header" }, el("h2", { class: "card-title", text: "Sponsored Bounties" })),
         p.bounties && p.bounties.length
-          ? makeTable(["Model", "Pays (per seeder)", "Chain", "Slots", "Pool", "Status", ""], p.bounties.map(renderBountyRow))
+          ? makeTable(["Release", "Pays (per seeder)", "Chain", "Slots", "Pool", "Status", ""], p.bounties.map(renderBountyRow))
           : el("p", { class: "muted", text: "No bounties sponsored by this key." })
-      )
-    );
+      ),
+    ].filter(Boolean));
   }
 
   async function renderInterop() {
@@ -3209,7 +3428,7 @@
     try {
       [modelsRes, bountiesRes] = await Promise.all([
         apiGet("/api/v1/models?limit=6"),
-        apiGet("/api/v1/bounties?limit=6"),
+        apiGet("/api/v1/bounties?limit=24"),
       ]);
     } catch (_) {}
     if (seq !== state.reqSeq) return;
@@ -3224,10 +3443,11 @@
         topModel = fbPullable[0] || null;
       } catch (_) {}
     }
+    const modelBounties = (bountiesRes.items || []).filter((b) => b.asset_type !== "dataset");
     const topBounty =
-      (bountiesRes.items || []).find((b) => b.status === "active" && !b.coverage_incomplete) ||
-      (bountiesRes.items || []).find((b) => b.status === "active") ||
-      (bountiesRes.items || [])[0] ||
+      modelBounties.find((b) => b.status === "active" && !b.coverage_incomplete) ||
+      modelBounties.find((b) => b.status === "active") ||
+      modelBounties[0] ||
       null;
     const heroTermHost = el("div", { class: "hero-term" });
 
@@ -3454,7 +3674,7 @@
             originBadge("pirateface", "From Pirate Face"),
             originBadge("openface", "From OpenFace")
           ),
-          el("p", { class: "interop-prose", text: "ShardBee accepts .safetensors, .gguf and .basalt weights, and .npz files containing only numeric arrays. When publishing or importing from Hugging Face, ShardBee checks the file structure. External torrent listings can describe files whose contents ShardBee hasn't inspected. These checks don't tell you whether a model is safe or good. It also accepts SentencePiece tokenizer models, JSON and text configs, and license, README and checksum files. Executable and pickle formats (.bin, .pt, .pkl, .py) and other archives are excluded." })
+          el("p", { class: "interop-prose", text: "ShardBee accepts .safetensors (including .st), .gguf and .basalt weights, and .npz files containing only numeric arrays. When publishing or importing from Hugging Face, ShardBee checks the file structure. External torrent listings can describe files whose contents ShardBee hasn't inspected. These checks don't tell you whether a model is safe or good. It also accepts SentencePiece tokenizer models, JSON and text configs, and license, README and checksum files. Executable and pickle formats (.bin, .pt, .pkl, .py) and other archives are excluded." })
         ),
         el("section", { class: "card" },
           el("div", { class: "card-header" }, el("h2", { class: "card-title", text: "3. Mirror & Seeder Bounties" })),
@@ -3497,7 +3717,39 @@
     } catch (_) {}
   }
 
+  async function renderClaim() {
+    ++state.reqSeq;
+    setActiveNav("claim");
+    document.title = "Claim Your Earnings — Seeding Bounties | ShardBee";
+    clear(main);
+    const host = el("div", { class: "claim-host" });
+    main.append(
+      el("div", { class: "section-head" },
+        el("div", null,
+          el("div", { class: "eyebrow eyebrow-amber" }, el("span", { class: "eyebrow-bar" }), "CLAIM // SEEDING BOUNTIES"),
+          el("h1", { class: "section-title", text: "Claim your earnings" }),
+          el("p", { class: "section-sub", text: "ShardBee prepares the claim and your wallet sends it. Payment needs enough verifier signatures and funds left in the bounty." })
+        )
+      ),
+      host
+    );
+    if (window.ShardBeeClaim && typeof window.ShardBeeClaim.mountClaimPage === "function") {
+      state.claimTeardown = window.ShardBeeClaim.mountClaimPage(host, { mode: MODE, link: navLink });
+    } else {
+      host.append(el("div", { class: "card" }, el("p", { class: "muted", text: "The claim tool didn't load. Refresh the page to try again." })));
+    }
+  }
+
+  function teardownClaim() {
+    if (typeof state.claimTeardown === "function") {
+      const td = state.claimTeardown;
+      state.claimTeardown = null;
+      try { td(); } catch (_) {}
+    }
+  }
+
   async function renderRoute() {
+    teardownClaim();
     if (state.debounceTimer) { clearTimeout(state.debounceTimer); state.debounceTimer = null; }
     const routeSeq = ++state.routeSeq;
     let path = window.location.pathname || "/";
@@ -3518,13 +3770,19 @@
         await homeDone;
         return;
       } else if (path === "/models") await renderModels();
-      else if (path === "/needs-seeders") await renderNeedsSeeders();
+      else if (path === "/datasets") await renderDatasets();
+      else if (path.startsWith("/datasets/")) {
+        const rest = path.slice("/datasets/".length), slash = rest.indexOf("/");
+        if (slash <= 0 || slash === rest.length - 1) return renderError(404, "Dataset not found");
+        await renderDatasetDetail(decodeURIComponent(rest.slice(0, slash)), rest.slice(slash + 1).split("/").map(decodeURIComponent).join("/"));
+      } else if (path === "/needs-seeders") await renderNeedsSeeders();
       else if (path.startsWith("/models/")) {
         const rest = path.slice("/models/".length), slash = rest.indexOf("/");
         if (slash <= 0 || slash === rest.length - 1) return renderError(404, "Model not found");
         await renderModelDetail(decodeURIComponent(rest.slice(0, slash)), rest.slice(slash + 1).split("/").map(decodeURIComponent).join("/"));
       } else if (path === "/bounties") await renderBounties();
       else if (path.startsWith("/bounties/")) await renderBountyDetail(decodeURIComponent(path.slice("/bounties/".length)));
+      else if (path === "/claim") await renderClaim();
       else if (path === "/publish") await renderPublish();
       else if (path.startsWith("/publishers/")) await renderPublisher(decodeURIComponent(path.slice("/publishers/".length)));
       else if (path === "/interop") await renderInterop();

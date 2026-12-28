@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import json
+import os
 import pickle
+import stat
 import struct
+import types
 import zipfile
 from io import BytesIO
 from pathlib import Path
 
 import pytest
 
+from shardbee import safety
 from shardbee.safety import (
     MAX_SAFETENSORS_HEADER,
     SafetyError,
@@ -20,6 +24,7 @@ from shardbee.safety import (
     validate_file_bytes,
     validate_file_on_disk,
     validate_gguf_header,
+    validate_open_fd,
     validate_path_set,
     validate_protobuf_model,
     validate_rel_path,
@@ -97,6 +102,11 @@ def test_path_set_collisions() -> None:
     ("path", "expected_role"),
     [
         ("model.safetensors", "weights"),
+        ("model.st", "weights"),
+        ("MODEL.ST", "weights"),
+        ("shards/layer-01.St", "weights"),
+        ("model.st.json", "config"),
+        ("model.st.sha256", "doc"),
         ("shards/model-00001.gguf", "weights"),
         ("model.basalt", "weights"),
         ("m-01.basalt", "weights"),
@@ -160,6 +170,13 @@ def test_allowed_filenames(path: str, expected_role: str) -> None:
         "other.model.v3",
         "tokenizer.model.v4",
         "weights.v3",
+        ".st",
+        "model.st.bak",
+        "model.st.py",
+        "model.st.zip",
+        "model.st2",
+        "model.rst",
+        "model.list",
     ],
 )
 def test_blocked_filenames(blocked_path: str) -> None:
@@ -494,3 +511,60 @@ def test_rel_path_bounds_and_safetensors_shape_bounds() -> None:
         {"z": {"dtype": "F32", "shape": [10**12, 0], "data_offsets": [0, 0]}}, b""
     )
     validate_safetensors_header(zero_raw, len(zero_raw))
+
+
+def test_safetensors_st_alias_validation_and_bounded_disk_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert safety.SAFETENSORS_EXTENSIONS == (".safetensors", ".st")
+    big = _make_safetensors(
+        {
+            "__metadata__": {"p": "x" * 70_000},
+            "w": {"dtype": "F32", "shape": [4], "data_offsets": [0, 16]},
+        },
+        b"\x00" * 16,
+    )
+    for name in ("model.st", "MODEL.ST"):
+        assert validate_file_bytes(name, big) == "weights"
+        validate_stream_header(name, big[:-8], len(big))
+        (tmp_path / name).write_bytes(big)
+        assert validate_file_on_disk(tmp_path, name) == "weights"
+    for bad in (
+        b"",
+        b"\x01\x02\x03\x04",
+        big[:100],
+        struct.pack("<Q", 4) + b"{bad" + b"\x00" * 8,
+        _make_safetensors(
+            {"w": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]}}, b"\x00" * 8
+        ),
+        struct.pack("<Q", MAX_SAFETENSORS_HEADER + 1) + b"{}",
+    ):
+        with pytest.raises(SafetyError):
+            validate_file_bytes("model.st", bad)
+
+    tlen = 5 * 1024**3
+    hdr = json.dumps(
+        {
+            "__metadata__": {"p": "x" * 70_000},
+            "w": {"dtype": "U8", "shape": [tlen], "data_offsets": [0, tlen]},
+        }
+    ).encode()
+    prefix, read_calls = struct.pack("<Q", len(hdr)) + hdr, []
+
+    class _BoundedStFile(BytesIO):
+        def read(self, size: int | None = -1) -> bytes:
+            assert size is not None and 0 <= size <= len(prefix)
+            read_calls.append(size)
+            return super().read(size)
+
+    fake_stat = types.SimpleNamespace(st_mode=stat.S_IFREG | 0o644, st_size=len(prefix) + tlen)
+    for attr, fn in (
+        ("fstat", lambda _fd: fake_stat),
+        ("dup", lambda _fd: 999),
+        ("lseek", lambda _fd, _off, _w: 0),
+        ("close", lambda _fd: None),
+        ("fdopen", lambda _fd, _mode: _BoundedStFile(prefix)),
+    ):
+        monkeypatch.setattr(os, attr, fn)
+    assert validate_open_fd("weights/HUGE.ST", 123) == "weights"
+    assert read_calls == [8, len(hdr)]

@@ -14,8 +14,14 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
-from shardbee.catalog.indexer import MAX_REPO_LEN, scrub_text
+from shardbee.catalog.indexer import (
+    DATASET_FORMAT_LABELS,
+    MAX_REPO_LEN,
+    format_dataset_rows,
+    scrub_text,
+)
 from shardbee.licenses import display_license_label
+from shardbee.safety import SAFETENSORS_EXTENSIONS
 
 try:
     from PIL import Image, ImageDraw, ImageFilter, ImageFont
@@ -40,6 +46,8 @@ BADGE = {
     "academic": ((158, 231, 222), (56, 198, 182), 0.14, 0.40),
     "nostr": ((215, 199, 239), (176, 146, 224), 0.14, 0.40),
     "magnet": (INK2, LINE, 0.10, 0.30),
+    "crawler": (NATIVE_HI, NATIVE, 0.15, 0.44),
+    "independent": (INK2, LINE, 0.10, 0.30),
 }
 _ORIGIN_BADGE = {
     "academic_torrents": ("Academic Torrents", "academic"),
@@ -81,9 +89,11 @@ def _weight_format(files: Any) -> str:
         if not isinstance(f, dict):
             continue
         low, role = str(f.get("path") or "").lower(), str(f.get("role") or "")
-        if role != "weights" and (role or not low.endswith((".safetensors", ".gguf", ".basalt"))):
+        if role != "weights" and (
+            role or not low.endswith((*SAFETENSORS_EXTENSIONS, ".gguf", ".basalt"))
+        ):
             continue
-        if low.endswith(".safetensors"):
+        if low.endswith(SAFETENSORS_EXTENSIONS):
             exts.add("SAFETENSORS")
         elif low.endswith(".gguf"):
             exts.add("GGUF")
@@ -95,6 +105,32 @@ def _weight_format(files: Any) -> str:
 
 
 def card_fields(src: dict[str, Any]) -> dict[str, str]:
+    if src.get("asset_type") == "dataset":
+        pub = src.get("publisher") if isinstance(src.get("publisher"), dict) else {}
+        ind = bool(pub.get("independent", True))
+        raw_lbl = _clean(pub.get("label"), 48)
+        if not ind and raw_lbl == "ShardBee (official)":
+            badge, kind = "ShardBee (official)", "official"
+        elif not ind and raw_lbl == "Trusted crawler":
+            badge, kind = "Trusted crawler", "crawler"
+        else:
+            badge, kind = "Independent publisher", "independent"
+        dom = _clean(pub.get("domain"), 64)
+        npub = _clean(src.get("npub"), 96)
+        by = dom or (f"{npub[:12]}…{npub[-6:]}" if len(npub) > 21 else npub)
+        fmt_lbl = DATASET_FORMAT_LABELS.get(str(src.get("format") or "").strip().lower(), "")
+        rows_lbl = format_dataset_rows(src.get("rows_declared")) or ""
+        return {
+            "repo": _clean(src.get("name") or src.get("repo"), MAX_REPO_LEN) or "unknown",
+            "badge": badge,
+            "badge_kind": kind,
+            "by": by,
+            "size": fmt_bytes(src.get("total_bytes")),
+            "files": str(max(0, int(src.get("file_count") or 0))),
+            "fmt": fmt_lbl,
+            "rows": rows_lbl,
+            "license": display_license_label(_clean(src.get("license"), 96)),
+        }
     vc = _clean(src.get("verified_creator"), 64)
     off = src.get("official_source")
     off_creator = _clean(off.get("creator") if isinstance(off, dict) else "", 64)
@@ -143,6 +179,8 @@ def _mark_sha256() -> str:
 
 def card_version(fields: dict[str, Any]) -> str:
     payload = [LAYOUT_VERSION, _mark_sha256(), *(fields.get(k, "") for k in _FIELD_KEYS)]
+    if "rows" in fields:
+        payload.append(fields.get("rows", ""))
     raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()[:12]
 
@@ -260,11 +298,18 @@ def render_card(fields: dict[str, Any]) -> bytes:
     lx, colgap = W - x0, 60
     lf = _font("share-tech-mono", 21)
     vf_mono, vf_sans = _font("ibm-plex-mono-600", 30), _font("ibm-plex-sans-600", 30)
-    cols = [
-        (lab, val, col, vf_mono)
-        for lab, val, col in (("SIZE", size, GREEN_HI), ("FILES", files, INK), ("FORMAT", fmt, INK))
-        if val
-    ]
+    cols_raw = (
+        (
+            ("SIZE", size, GREEN_HI),
+            ("FORMAT", fmt, INK),
+            ("ROWS", str(fields.get("rows") or ""), INK)
+            if fields.get("rows")
+            else ("FILES", files, INK),
+        )
+        if "rows" in fields
+        else (("SIZE", size, GREEN_HI), ("FILES", files, INK), ("FORMAT", fmt, INK))
+    )
+    cols = [(lab, val, col, vf_mono) for lab, val, col in cols_raw if val]
 
     def _strip_x(cs: list[tuple[str, str, tuple[int, int, int], Any]]) -> float:
         return x0 + sum(

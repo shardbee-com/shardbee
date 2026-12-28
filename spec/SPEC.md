@@ -20,7 +20,9 @@ Wire identifiers are independent of implementation branding and do not change on
 | `ROLE_EXT` | `"ext"` | External BitTorrent v1 torrent entry role |
 | `MANIFEST_SCHEMA` | `"shardbee.manifest.v1"` | Kind A hybrid v1+v2 manifest JSON schema |
 | `SCHEMA_EXT_BTV1` | `"shardbee.manifest.ext-btv1.v1"` | Kind A external BitTorrent v1 (`btih`-only) manifest JSON schema |
+| `DATASET_MANIFEST_SCHEMA` | `"shardbee.dataset.manifest.v1"` | Kind A dataset hybrid v1+v2 manifest JSON schema |
 | `REFS_SCHEMA` | `"shardbee.refs.v1"` | Kind B mutable refs/tags JSON schema |
+| `DATASET_REFS_SCHEMA` | `"shardbee.dataset.refs.v1"` | Kind B mutable dataset refs/tags JSON schema |
 | `BOUNTY_OFFER_SCHEMA` | `"shardbee.bounty.offer.v1"` | Sponsor bounty offer |
 | `BOUNTY_ACCEPT_SCHEMA` | `"shardbee.bounty.accept.v1"` | Permissionless seeder enrollment |
 | `BOUNTY_SLOT_SCHEMA` | `"shardbee.bounty.slot.v1"` | Sponsor slot assignment |
@@ -211,6 +213,20 @@ All structured event contents (`33003–33013`) MUST be canonical RFC 8785 JSON 
 }
 ```
 
+#### Dataset Release (`shardbee.dataset.manifest.v1`, `role: "own"`)
+
+Dataset manifests use `schema: "shardbee.dataset.manifest.v1"` on Kind `33003` and `schema: "shardbee.dataset.refs.v1"` on Kind `33004`. Schema alone decides the asset type; model schemas refuse repos starting with `datasets/`, and dataset schemas require `repo` under `datasets/<org>/<name>` (or `datasets/<slug>` for native releases).
+
+- Bridged datasets carry `hf_origin: {"repo": "<org>/<name>", "repo_type": "dataset", "commit": "<40-hex>", "upstream_digest_alg": ...}` with `repo == "datasets/" + hf_origin.repo` and `profile: "pf-hybrid-1"`.
+- Native datasets omit `hf_origin`, use `profile: "shardbee-1"`, and derive `revision` from the dataset allow-list below.
+- `base_model` and `torrents[].file_map` are forbidden; only `role: "own"` is allowed.
+- `dataset` is required with `skipped: {"files": <0..20000>, "bytes": <0..2^53-1>}` and optional `size_category`.
+- Files are classified by the dataset file policy (`data`, `config`, `doc`, `license`); at least one non-empty `data` file is required, total size (`included + skipped.bytes`, with dotfiles counted before filtering) is capped at 500 GB, and coverage satisfies `included * 10 >= total * 9`.
+- NIP-35 mirror events (`2003`) are not emitted for datasets.
+- Dataset curation decisions reuse `shardbee:curator:review` (`Kind 33012`) with `crawler` set to the publisher pubkey hex, `btih` to the primary BTIH, `candidate_sha256` to `manifest_digest(body)`, `repo` to `datasets/...`, `action` to `approve` or `reject`, and `decided_at` to a Unix timestamp. Dataset decisions are never pruned automatically.
+- Dataset file policy (first match wins): dotfiles are excluded (not counted as skipped, still counted toward the 500 GB cap); license files (`LICENSE`, `NOTICE`, `COPYING`, and standard spelling variants; bare, `.txt`, `.md`), docs (`README`, `.md`, `.markdown`, checksum files), and configs (`.yaml`, `.yml`, `dataset_info.json`, `dataset_infos.json`, `dataset_dict.json`, `state.json`, `manifest.json`, `schema.json`, `metadata.json`, `croissant.json`) require UTF-8 text `<= 32 MiB` (`.sql` docs `<= 1 MiB`); data files accept `.parquet` (`PAR1` header/footer, `>= 12` bytes), `.arrow`/`.ipc`/`.feather` (`ARROW1` `>= 18` bytes or `FF FF FF FF` `>= 8` bytes), and `.jsonl`/`.ndjson`/`.json`/`.csv`/`.tsv`/`.txt` (streamed UTF-8 text without NUL, ZIP magic, or `#!`); all other files, empty data files, and oversized non-data files are skipped and counted in `dataset.skipped`.
+- Open dataset license allow-list (exact case-insensitive match on every declared license before display normalization): `CC0-1.0`, `PDDL-1.0`, `Unlicense`, `CC-BY-3.0`, `CC-BY-4.0`, `CC-BY-SA-3.0`, `CC-BY-SA-4.0`, `ODC-By-1.0`, `ODbL-1.0`, `CDLA-Permissive-1.0`, `CDLA-Permissive-2.0`, `CDLA-Sharing-1.0`, `Apache-2.0`, `MIT`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `MPL-2.0` (plus short aliases `cc0`, `pddl`, `odc-by`, `odbl`). Any other license is contested.
+
 > Valid `(schema, profile, role, hf_origin)` combinations:
 > - `shardbee.manifest.v1` / `shardbee-1`: `role: "own"`, `hf_origin` MUST be absent.
 > - `shardbee.manifest.v1` / `pf-hybrid-1`: `role: "own"` or `"pf"`, `hf_origin` MUST be present.
@@ -236,6 +252,9 @@ For native releases (`hf_origin` absent), `revision` is the first 40 lowercase h
 ```
 allow-list("shardbee.manifest.v1") = {
   schema, repo, parent_revision, files, license, base_model, hf_origin, ext
+}
+allow-list("shardbee.dataset.manifest.v1") = {
+  schema, repo, parent_revision, files, license, hf_origin, dataset, ext
 }
 ```
 
@@ -300,7 +319,7 @@ The loopback BEP 19 web-seed shim serves a single HF route `/ws/<org>/<model>/<c
 
 | Role | Matching Filenames / Extensions | Payload Validation |
 |---|---|---|
-| `"weights"` | `.safetensors`, `.gguf`, `.basalt` | Safetensors header ≤ 25 MiB & contiguous in-bounds offsets; GGUF magic `GGUF` v2/v3; Basalt 64 KiB header (`BASALTMF` v2/v3, aligned non-overlapping per-part section table and multi-part records/filename suffix `-NN.basalt`, without hashing sections) |
+| `"weights"` | `.safetensors` (including `.st`), `.gguf`, `.basalt` | Safetensors header ≤ 25 MiB & contiguous in-bounds offsets; GGUF magic `GGUF` v2/v3; Basalt 64 KiB header (`BASALTMF` v2/v3, aligned non-overlapping per-part section table and multi-part records/filename suffix `-NN.basalt`, without hashing sections) |
 | `"tokenizer"` | `tokenizer.model`, `tokenizer.model.v3`, `spiece.model`, `.tiktoken`, or allowed text files whose basename contains `tokenizer`, `vocab`, or `merges` | Protobufs ≤ 32 MiB, not pickle/ZIP, valid ModelProto top-level wire tags |
 | `"license"` | Extensionless or `.txt`/`.md`/`.markdown` stem in `{LICENSE, LICENCE, NOTICE, COPYING}` | UTF-8 text, no NUL/ZIP/shebang |
 | `"doc"` | `.nfo`, `.sfv`, `.md5`, `.sha1`, `.sha256`, `.sha512` (checked before license/tokenizer heuristics, so `tokenizer.json.sha256` and `LICENSE.nfo` classify as `"doc"`), `.md`, `.markdown`, extensionless/text stem in `{README, MODEL_CARD}`, extensionless `{SHA256SUMS, MD5SUMS, SHA1SUMS, SHA512SUMS}` (`SHA256SUMS.txt` remains `"config"`), and — exclusively for multi-file `ext-btv1-1` external torrents/manifests — exact root `.gitattributes` | UTF-8 text, no NUL/ZIP/shebang (external BT v1 manifests do not decode doc payloads; Academic Torrents, NIP-35, and native/bridged manifests never admit root `.gitattributes`, while curated official-registry entries intentionally accept it) |
@@ -544,12 +563,12 @@ Resolution order: `npub1.../<repo>` → NIP-05 (`user@domain/<repo>` or `domain/
 
 - `HEAD` triggers background pre-warming of initial pieces.
 - Only pieces verified against the signed v2 Merkle tree are served.
-- `.safetensors`, `.gguf`, `.basalt` (64 KiB header), complete `.npz` files, and protobuf headers are validated before forwarding any payload byte, including for range requests (even when headers or `.npz` archives span multiple pieces).
+- `.safetensors` (including `.st`), `.gguf`, `.basalt` (64 KiB header), complete `.npz` files, and protobuf headers are validated before forwarding any payload byte, including for range requests (even when headers or `.npz` archives span multiple pieces).
 - Full-file `GET` responses compute a streaming linear `SHA-256` and **hold the final chunk** until the digest matches the signed manifest; any mismatch aborts the stream and marks the file failed.
 
 ### 6.4 Catalog Publisher Domain Badges (NIP-05)
 
-- **Opt-in catalog verification:** When enabled (`--verify-publisher-domains`, off by default), the catalog polls public relays (excluding `relay.shardbee.com`) for kind-0 profiles of known publishers and checks `https://<domain>/.well-known/nostr.json?name=_` over SSRF-safe HTTPS without redirects through a separate local source-bound egress helper over a Unix socket, with no direct fallback from the catalog process. If the helper is unavailable, checks stop and domains stay due until it returns.
-- **Root names only:** Only `_@domain` on valid ASCII domains (at most 64 characters) earns a domain badge (`✓ example.org`). Named addresses (such as `alice@example.org`) do not earn catalog domain badges. Official ShardBee keys always take priority, and reserved domains are refused before lookup.
+- **Opt-in catalog verification:** When enabled (`--verify-publisher-domains`, off by default), the catalog polls public relays (excluding `relay.shardbee.com`) for kind-0 profiles of known publishers and checks `https://<domain>/.well-known/nostr.json?name=<url-encoded-name>` (using `_` for root claims and the normalized, URL-encoded name for named claims) over SSRF-safe HTTPS without redirects through a separate local source-bound egress helper over a Unix socket, with no direct fallback from the catalog process. If the helper is unavailable, checks stop and domains stay due until it returns.
+- **Root and named addresses:** Both `_@domain` (shown as `✓ example.org`) and named addresses `name@domain` (shown as the full address, `✓ alice@example.org`) on valid ASCII domains (at most 64 characters) with ASCII names (`[a-z0-9._-]`, at most 32 characters) are eligible. Official ShardBee keys always take priority, and reserved names and domains are refused before lookup.
 - **Recheck & grace window:** Verified domains are rechecked every 12 hours (`43,200` s). A mismatched key, `404`/`410`, or missing entry removes the badge immediately; transient errors retain a previously verified badge for up to 24 hours (`86,400` s) after its last successful check.
 - **Honest scope:** A domain badge confirms only that the domain's `nostr.json` and the publisher's signed profile agree on the publisher ID — never that models are safe or endorsed.

@@ -7,6 +7,7 @@ import copy
 import hashlib
 import heapq
 import json
+import logging
 import math
 import os
 import re
@@ -23,7 +24,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlsplit
 
-from shardbee import safety
+from shardbee import dataset_policy, safety
 from shardbee.bounty.donate_recipe import (
     DONATION_CLAIM_GRACE_DAYS,
     DONATION_CUSTOM_DAYS,
@@ -46,9 +47,12 @@ from shardbee.bounty.events import (
     BountyEventError,
     get_offer_settlement,
     manifest_digest,
+    offer_duration_epochs,
     parse_decimal_amount,
+    select_claimable_milestone,
     verify_attestation,
     verify_bounty_offer,
+    verify_bounty_voucher,
     verify_settlement,
     verify_slot_assignment,
 )
@@ -61,7 +65,7 @@ from shardbee.catalog.downloads import (
     validate_downloadable_torrent,
 )
 from shardbee.catalog.hf_summaries import lookup_hf_summary
-from shardbee.catalog.identity import is_official_pubkey, publisher_identity
+from shardbee.catalog.identity import is_official_pubkey, official_pubkeys, publisher_identity
 from shardbee.catalog.latest import group_latest
 from shardbee.catalog.scraper import compute_swarm_status
 from shardbee.constants import (
@@ -70,7 +74,9 @@ from shardbee.constants import (
     BOUNTY_OFFER_SCHEMA,
     BOUNTY_SETTLEMENT_SCHEMA,
     BOUNTY_SLOT_SCHEMA,
+    CURATOR_REVIEW_D,
     CURATOR_TRUST_D,
+    DATASET_REPO_PREFIX,
     DEFAULT_NOSTR_RELAYS,
     DEFAULT_SCRAPE_INTERVAL_S,
     DEFAULT_SCRAPE_STALE_AFTER_S,
@@ -79,6 +85,7 @@ from shardbee.constants import (
     KIND_BOUNTY_OFFER,
     KIND_BOUNTY_SETTLEMENT,
     KIND_BOUNTY_SLOT,
+    KIND_BOUNTY_VOUCHER,
     KIND_CURATOR_DOC,
     KIND_MANIFEST,
     KIND_REFS,
@@ -93,7 +100,8 @@ from shardbee.constants import (
     TORRENT_BLOB_MAX_BYTES,
     UNSPECIFIED_LICENSE,
 )
-from shardbee.curator import CuratorError, merge_trust_policies
+from shardbee.curator import CuratorError, merge_trust_policies, resolve_review_decisions
+from shardbee.dataset_policy import dataset_row_eligible, is_dataset_repo, is_ours
 from shardbee.evm import (
     ESCROW_MODE_EVM_V1,
     EVM_ESCROW_CHAINS,
@@ -101,19 +109,26 @@ from shardbee.evm import (
     PUBLIC_VERIFIER_THRESHOLD,
     SHARDBEE_ESCROW_CONTRACT_ADDRESS,
     PublicVerifierSpec,
+    encode_claim,
+    format_atomic_amount,
+    get_chain_spec,
     is_testnet_chain,
+    normalize_evm_address,
+    resolve_token_by_address,
 )
 from shardbee.index import Index
 from shardbee.manifest import (
     ManifestError,
     PinConflictError,
+    dataset_loading_call,
     is_ext_btv1_manifest,
+    manifest_asset_type,
     primary_torrent_entry,
     serialized_event_bytes,
     verify_manifest_event,
     verify_refs_event,
 )
-from shardbee.nip05 import parse_root_claim
+from shardbee.nip05 import parse_badge_claim
 from shardbee.nostr.event import Event, get_d_tag
 from shardbee.nostr.keys import decode_nip19, encode_npub
 from shardbee.nostr.relay import RelayPool
@@ -154,6 +169,13 @@ OFFER_PAGE_ROWS, OFFER_PAGE_BYTES = 64, 2 * 1024 * 1024
 CHILD_PAGE_ROWS, CHILD_PAGE_BYTES = 64, 2 * 1024 * 1024
 MAX_DETAIL_CACHE_ENTRIES = 128
 MAX_BOUNTY_PROJ_CACHE_ENTRIES = 2_048
+MAX_VOUCHER_EVENT_BYTES = 4 * 1024
+MAX_ESCROW_VOUCHERS_PER_BOUNTY = 10_000
+MAX_DB_ESCROW_VOUCHERS = 50_000
+VOUCHER_INGEST_CHUNK = 25
+_VOUCHER_STREAM_KEY = ("tag", KIND_BOUNTY_VOUCHER)
+_VOUCHER_D_RE = re.compile(r"^voucher:([0-9a-f]{32}):(0x[0-9a-f]{40}):([1-9][0-9]{0,77})\Z")
+_LOG = logging.getLogger(__name__)
 
 ALLOWED_CATALOG_KINDS = frozenset(
     {
@@ -200,8 +222,59 @@ LABEL_EXT_MAGNET_ONLY = "Older torrent · magnet only"
 LABEL_SETTLEMENT = "Sponsor-signed settlement"
 NEEDS_SEEDERS_MAX = 2
 VALID_MODEL_SORTS = frozenset(
-    {"added", "live_first", "newest", "seeders", "size_asc", "size_desc", "needs_seeders"}
+    {
+        "added",
+        "live_first",
+        "newest",
+        "seeders",
+        "downloads",
+        "size_asc",
+        "size_desc",
+        "needs_seeders",
+    }
 )
+VALID_DATASET_FORMATS = frozenset({"parquet", "arrow", "json", "csv", "text", "mixed"})
+VALID_DATASET_SORTS = frozenset({"newest", "seeders", "size_asc", "size_desc"})
+DATASET_FORMAT_LABELS: dict[str, str] = {
+    "parquet": "Parquet",
+    "arrow": "Arrow",
+    "json": "JSON",
+    "csv": "CSV",
+    "text": "Text",
+    "mixed": "Mixed",
+}
+DATASET_ROWS_LABELS: dict[str, str] = {
+    "n<1K": "Under 1K",
+    "1K<n<10K": "1K\u201310K",
+    "10K<n<100K": "10K\u2013100K",
+    "100K<n<1M": "100K\u20131M",
+    "1M<n<10M": "1M\u201310M",
+    "10M<n<100M": "10M\u2013100M",
+    "100M<n<1B": "100M\u20131B",
+    "1B<n<10B": "1B\u201310B",
+    "10B<n<100B": "10B\u2013100B",
+    "100B<n<1T": "100B\u20131T",
+    "n>1T": "Over 1T",
+}
+
+
+def strip_dataset_prefix(repo: str) -> str:
+    return repo[len(DATASET_REPO_PREFIX) :] if repo.startswith(DATASET_REPO_PREFIX) else repo
+
+
+def format_dataset_rows(raw: str | None) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    s = scrub_text(raw, max_len=64)
+    if not s:
+        return None
+    return DATASET_ROWS_LABELS.get(s, s)
+
+
+def dataset_load_snippet(files: Iterable[Mapping[str, Any]]) -> str | None:
+    """Return a Python datasets load_dataset snippet when >= 90% of data bytes share one supported extension."""
+    call = dataset_loading_call(files)
+    return f"from datasets import load_dataset\n\nds = {call}" if call else None
 
 
 def _freshness_fields(raw_added_at: int, *, now_int: int) -> tuple[int, bool]:
@@ -218,6 +291,9 @@ def _copy_projected_model(item: dict[str, Any]) -> dict[str, Any]:
     if isinstance(out.get("ext_origin"), dict):
         out["ext_origin"] = dict(out["ext_origin"])
     return out
+
+
+LIVE_SMALL_RELEASE_MAX_BYTES = 1_048_576
 
 
 @dataclass(frozen=True)
@@ -245,6 +321,7 @@ class CatalogConfig:
     internal_tracker_networks: tuple[str, ...] = ()
     metrics_dir: str | None = None
     verify_publisher_domains: bool = False
+    small_release_max_bytes: int | None = None
     allow_loopback: bool = False
     relay_timeout_s: float = 10.0
     max_msg_size: int = CATALOG_MAX_MSG_SIZE
@@ -287,6 +364,8 @@ class SyncResult:
     stats: IngestStats = field(default_factory=IngestStats)
     backfill_pending: bool = False
     made_progress: bool = False
+    voucher_backfill_pending: bool = False
+    voucher_made_progress: bool = False
 
 
 def _has_ctrl_or_space(s: str) -> bool:
@@ -363,11 +442,15 @@ class _BountySnapshot:
     total_by_repo: dict[tuple[str, str], int]
     bounties_by_release: dict[tuple[str, str, str], list[dict[str, Any]]]
     open_id_by_release: dict[tuple[str, str, str], str]
+    model_count: int
     active_count: int
     open_count: int
     full_count: int
     open_slots: int
     settled_count: int
+    all_open_count: int
+    all_full_count: int
+    all_settled_count: int
     active_budgets: dict[str, str]
     settled_totals: dict[str, str]
 
@@ -1096,6 +1179,9 @@ class CatalogIndexer:
         )
         self._blob_dir_verify_cache: dict[tuple[str, str, str, str, int, int], bool] = {}
         self._curator_trust_docs: dict[str, dict[str, Any]] = {}
+        self._curator_review_docs: dict[str, dict[str, Any]] = {}
+        self._dataset_offer_event_ids: frozenset[str] = frozenset()
+        self._all_dataset_offer_event_ids: frozenset[str] = frozenset()
         self._pending_unignore_authors: set[str] = set()
         self._unignore_kinds_remaining: set[int] = set()
         self._verified_creators: dict[str, str] = {}
@@ -1134,6 +1220,7 @@ class CatalogIndexer:
         self._load_persisted_curator_state()
         self._primary_head_seen: set[tuple[str, int]] = set()
         self._cold_sync_saw_events: bool = False
+        self._catalog_guard_snapshot: dict[str, Any] | None = None
         raw_ready = self.store.get_catalog_meta("initial_sync_complete")
         self._initial_sync_complete: bool = raw_ready == "1"
         if not self._initial_sync_complete:
@@ -1147,6 +1234,7 @@ class CatalogIndexer:
                     # Cold DB: persist '0' so an interrupted first backfill cannot trigger
                     # the pre-M13 warm-DB shortcut on restart.
                     self.store.set_catalog_meta("initial_sync_complete", "0")
+        self.refresh_catalog_guard()
 
     def _mark_initial_sync_complete(self) -> bool:
         """Persist one-way readiness latch in catalog_meta('initial_sync_complete', '1')."""
@@ -1161,13 +1249,19 @@ class CatalogIndexer:
             return False
         if self._cold_sync_saw_events and self.store.count_manifests() == 0:
             return False
-        return self._mark_initial_sync_complete()
+        marked = self._mark_initial_sync_complete()
+        if marked:
+            self.refresh_catalog_guard()
+        return marked
 
     def is_ready(self) -> bool:
         return self._initial_sync_complete
 
+    def _catalog_backfill_pending(self) -> bool:
+        return any(k != _VOUCHER_STREAM_KEY for k in self._backfill_until)
+
     def has_backfill_pending(self) -> bool:
-        return bool(self._backfill_until) or bool(
+        return self._catalog_backfill_pending() or bool(
             self._pending_unignore_authors and self._unignore_kinds_remaining
         )
 
@@ -1196,10 +1290,106 @@ class CatalogIndexer:
             self._unignore_kinds_remaining = {KIND_MANIFEST, KIND_REFS, KIND_BOUNTY_OFFER}
         if self._curators:
             loaded = self.store.load_curator_events(
-                authors=self._curators, d_tags=[CURATOR_TRUST_D]
+                authors=self._curators, d_tags=[CURATOR_TRUST_D, CURATOR_REVIEW_D]
             )
-            self._curator_trust_docs = {pk: body for (pk, _slot), (_ev, body) in loaded.items()}
+            self._curator_trust_docs = {
+                pk: body for (pk, slot), (_ev, body) in loaded.items() if slot == CURATOR_TRUST_D
+            }
+            self._curator_review_docs = {
+                pk: body for (pk, slot), (_ev, body) in loaded.items() if slot == CURATOR_REVIEW_D
+            }
         self._apply_effective_policy(prev_ignored=prev_ignored)
+
+    def dataset_offer_event_ids(self) -> frozenset[str]:
+        return self._dataset_offer_event_ids
+
+    def _refresh_dataset_offer_ids(self) -> None:
+        ds_only_btmhs = self.store.dataset_only_btmhs()
+        ds_ids: set[str] = set()
+        all_ds_ids: set[str] = set()
+        for batch in self.store.catalog_iter_bounty_offers_paged(
+            batch_rows=OFFER_PAGE_ROWS,
+            batch_bytes=OFFER_PAGE_BYTES,
+            max_total=self.config.max_db_bounties,
+        ):
+            for oev in batch:
+                offer = _parse_stored_offer(oev)
+                if offer is None:
+                    continue
+                btmh = str(offer.get("btmh") or "").lower()
+                matched, primary_meta = self._match_offer_releases(
+                    btmh=btmh,
+                    revision=str(offer.get("revision") or ""),
+                    want_digest=str(offer.get("manifest_digest") or ""),
+                    want_event_id=str(offer.get("manifest_event_id") or ""),
+                )
+                is_ds_allowed = bool(
+                    matched
+                    and primary_meta is not None
+                    and primary_meta.get("asset_type") == "dataset"
+                )
+                is_ds_offer = (
+                    is_dataset_repo(offer.get("repo"))
+                    or (len(btmh) == 64 and btmh in ds_only_btmhs)
+                    or is_ds_allowed
+                    or (primary_meta is not None and bool(primary_meta.get("_dataset_blocked")))
+                )
+                if is_ds_offer:
+                    all_ds_ids.add(oev.id)
+                    if not is_ds_allowed:
+                        ds_ids.add(oev.id)
+        self._dataset_offer_event_ids = frozenset(ds_ids)
+        self._all_dataset_offer_event_ids = frozenset(all_ds_ids)
+
+    def _refresh_dataset_visibility(self) -> int:
+        rows = self.store.list_dataset_manifests_for_visibility()
+        if not rows:
+            return 0
+        dec_cache: dict[str, dict[tuple[str, str], dict[str, Any]]] = {}
+        updates: list[tuple[int, str, str, str]] = []
+        for r in rows:
+            pk = str(r["pubkey"])
+            repo = str(r["repo"])
+            rev = str(r["revision"])
+            btih = str(r["btih"] or "").lower()
+            digest = str(r["manifest_digest"] or "").lower()
+            lic_open = bool(r["license_open"])
+            cur_vis = int(r["visible"])
+
+            if pk not in dec_cache:
+                dec_cache[pk] = (
+                    resolve_review_decisions(
+                        self._curators, self._curator_review_docs, crawler_pubkey=pk
+                    )
+                    if self._curators
+                    else {}
+                )
+            dec = dec_cache[pk].get((btih, digest))
+            if dec is not None and dec.get("repo") and dec["repo"] != repo:
+                dec = None
+
+            if dec is not None and dec.get("action") == "reject":
+                want_vis = 0
+            elif is_ours(pk, trusted_crawlers=self._static_trusted_crawlers):
+                want_vis = 1 if lic_open else 0
+            else:
+                want_vis = 1 if (dec is not None and dec.get("action") == "approve") else 0
+
+            if want_vis != cur_vis:
+                updates.append((want_vis, pk, repo, rev))
+
+        if not updates:
+            return 0
+        changed = self.store.set_dataset_manifest_visibility(updates)
+        if changed > 0:
+            self._ingest_gen += 1
+            self._bounty_cache = None
+            self._bounty_proj_cache.clear()
+            self._bounty_detail_cache.clear()
+            self._model_detail_cache.clear()
+            self._model_detail_raw_added_at.clear()
+            self._invalidate_home_caches()
+        return changed
 
     def _apply_effective_policy(self, *, prev_ignored: set[str] | None = None) -> None:
         old_ignored = set(self._ignored_pubkeys) if prev_ignored is None else set(prev_ignored)
@@ -1267,41 +1457,89 @@ class CatalogIndexer:
 
         self._save_meta_pubkey_set("last_effective_ignored", self._ignored_pubkeys)
         self._save_meta_pubkey_set("pending_unignore_authors", self._pending_unignore_authors)
+        self._refresh_dataset_visibility()
+        self._refresh_dataset_offer_ids()
+        if hasattr(self, "_initial_sync_complete"):
+            self.refresh_catalog_guard()
 
     def ingest_curator_events(self, events: Iterable[Event], *, now: int | None = None) -> int:
-        """Verify and monotonically apply Kind 33012 curator trust events from configured curators."""
+        """Verify and monotonically apply Kind 33012 curator trust and review events."""
         if not self._curators:
             return 0
         ts_now = self._now_int() if now is None else int(now)
-        updated = 0
+        updated_trust = 0
+        updated_review = 0
         for ev in events:
             if not isinstance(ev, Event) or ev.kind != KIND_CURATOR_DOC:
                 continue
             if ev.pubkey not in self._curators:
                 continue
+            d_tag = get_d_tag(ev)
+            if d_tag not in (CURATOR_TRUST_D, CURATOR_REVIEW_D):
+                continue
             try:
                 stored, _d_tag, _body = self.store.upsert_curator_event(
                     ev,
                     allowed_authors=self._curators,
-                    expected_d=CURATOR_TRUST_D,
+                    expected_d=d_tag,
                     now=ts_now,
                 )
             except CuratorError:
                 continue
             if stored:
-                updated += 1
-        if updated > 0:
+                if d_tag == CURATOR_TRUST_D:
+                    updated_trust += 1
+                else:
+                    updated_review += 1
+        if updated_trust > 0 or updated_review > 0:
             loaded = self.store.load_curator_events(
-                authors=self._curators, d_tags=[CURATOR_TRUST_D]
+                authors=self._curators, d_tags=[CURATOR_TRUST_D, CURATOR_REVIEW_D]
             )
-            self._curator_trust_docs = {pk: body for (pk, _slot), (_ev, body) in loaded.items()}
-            self._apply_effective_policy()
-        return updated
+            if updated_trust > 0:
+                self._curator_trust_docs = {
+                    pk: body
+                    for (pk, slot), (_ev, body) in loaded.items()
+                    if slot == CURATOR_TRUST_D
+                }
+            if updated_review > 0:
+                self._curator_review_docs = {
+                    pk: body
+                    for (pk, slot), (_ev, body) in loaded.items()
+                    if slot == CURATOR_REVIEW_D
+                }
+            if updated_trust > 0:
+                self._apply_effective_policy()
+            else:
+                self._refresh_dataset_visibility()
+                self._refresh_dataset_offer_ids()
+        return updated_trust + updated_review
 
     def get_torrent_blob_by_sha(self, sha64: str) -> bytes | None:
         """Read & verify a <= 2 MiB metadata blob by exact SHA-256 from --torrent-blob-dir (M10 D4)."""
         if self._torrent_blob_dir is None or not _HEX64_RE.match(sha64):
             return None
+        asset_types = self.store.get_torrent_sha_asset_types(sha64)
+        if "dataset" in asset_types and "model" not in asset_types:
+            rows = self.store.get_manifests_by_torrent_sha(sha64)
+            allowed = next((r for r in rows if self.dataset_torrent_allowed(r)), None)
+            if allowed is None:
+                return None
+            raw = read_torrent_blob_from_dir(
+                self._torrent_blob_dir, sha64, max_bytes=TORRENT_BLOB_MAX_BYTES
+            )
+            if raw is None:
+                return None
+            try:
+                return validate_downloadable_torrent(
+                    raw,
+                    expected_sha256=sha64,
+                    expected_btih=str(allowed["btih"]),
+                    expected_btmh=str(allowed["btmh"]),
+                    role=str(allowed.get("role") or "own"),
+                    max_bytes=TORRENT_BLOB_MAX_BYTES,
+                )
+            except (ValueError, safety.SafetyError):
+                return None
         raw = read_torrent_blob_from_dir(
             self._torrent_blob_dir, sha64, max_bytes=TORRENT_BLOB_MAX_BYTES
         )
@@ -1309,6 +1547,13 @@ class CatalogIndexer:
             return None
         try:
             meta = parse_torrent(raw)
+            if "model" not in asset_types:
+                has_weights = False
+                for tf in meta.regular_files:
+                    if safety.classify_file_role(tf.path) == "weights":
+                        has_weights = True
+                if not has_weights:
+                    return None
             return validate_downloadable_torrent(
                 raw,
                 expected_sha256=sha64,
@@ -1394,7 +1639,13 @@ class CatalogIndexer:
             return "evict", pub_count
         return "allow", pub_count
 
-    def ingest_events(self, events: Iterable[Event], *, now: int | None = None) -> IngestStats:
+    def ingest_events(
+        self,
+        events: Iterable[Event],
+        *,
+        now: int | None = None,
+        _refresh_guard: bool = True,
+    ) -> IngestStats:
         stats = IngestStats()
         ts_now = self._now_int() if now is None else int(now)
         max_ts = ts_now + MAX_FUTURE_SKEW_S
@@ -1419,6 +1670,8 @@ class CatalogIndexer:
             else:
                 children.append(ev)
 
+        dataset_manifest_ingested = False
+        offer_ingested = False
         for ev in manifests:
             try:
                 repo, rev = _prevalidate_manifest_event(ev)
@@ -1466,9 +1719,13 @@ class CatalogIndexer:
                         stats.dropped_cap += 1
                         continue
                 if blob_raw is not None:
-                    self.index.ingest_manifest(ev, torrent_bytes=blob_raw, store_blob=False)
+                    ing_body = self.index.ingest_manifest(
+                        ev, torrent_bytes=blob_raw, store_blob=False
+                    )
                 else:
-                    self.index.ingest_manifest(ev)
+                    ing_body = self.index.ingest_manifest(ev)
+                if manifest_asset_type(ing_body) == "dataset":
+                    dataset_manifest_ingested = True
                 stats.accepted += 1
             except (
                 ManifestError,
@@ -1574,6 +1831,7 @@ class CatalogIndexer:
                         stats.dropped_cap += 1
                         continue
                 self.store.upsert_bounty_event(ev, bid, seen_at=float(ts_now))
+                offer_ingested = True
                 stats.accepted += 1
             except (BountyEventError, ValueError, TypeError, RecursionError):
                 stats.rejected += 1
@@ -1712,6 +1970,10 @@ class CatalogIndexer:
             ):
                 stats.rejected += 1
 
+        if dataset_manifest_ingested:
+            self._refresh_dataset_visibility()
+        if dataset_manifest_ingested or offer_ingested:
+            self._refresh_dataset_offer_ids()
         if stats.accepted > 0 or coverage_marked:
             self._ingest_gen += 1
             self._bounty_cache = None
@@ -1722,6 +1984,185 @@ class CatalogIndexer:
         if stats.dropped_cap > 0:
             self._cap_hit = True
         self.last_sync_stats = stats
+        if _refresh_guard:
+            self.refresh_catalog_guard(now=float(ts_now))
+        return stats
+
+    def _gc_stale_escrow_vouchers(self, ts_now: int) -> int:
+        stale: list[str] = []
+        for vbid in self.store.list_escrow_voucher_bounty_ids():
+            oev = self.store.catalog_get_bounty_offer(vbid)
+            parsed = _parse_stored_offer(oev) if oev is not None else None
+            st = get_offer_settlement(parsed) if parsed is not None else None
+            if oev is None or parsed is None or st is None or ts_now > int(st["claim_deadline"]):
+                stale.append(vbid)
+        return self.store.delete_escrow_vouchers_for_bounties(stale)
+
+    def _load_voucher_offer(
+        self, bid: str
+    ) -> tuple[Event, dict[str, Any], dict[str, Any], dict[str, str], list[str], int] | None:
+        oev = self.store.catalog_get_bounty_offer(bid)
+        parsed = _parse_stored_offer(oev) if oev is not None else None
+        st = get_offer_settlement(parsed) if parsed is not None else None
+        if (
+            oev is None
+            or parsed is None
+            or st is None
+            or oev.pubkey in self._ignored_pubkeys
+            or int(st["chain_id"]) not in MAINNET_ESCROW_CHAIN_IDS
+            or str(st["contract"]).lower() != SHARDBEE_ESCROW_CONTRACT_ADDRESS.lower()
+        ):
+            return None
+        pk_to_v = {
+            v["nostr_pubkey"].lower(): v["address"]
+            for v in (st.get("verifiers") or ())
+            if isinstance(v, dict)
+            and isinstance(v.get("nostr_pubkey"), str)
+            and isinstance(v.get("address"), str)
+        }
+        try:
+            epochs = offer_duration_epochs(
+                int(parsed["start_at"]), int(parsed["end_at"]), int(parsed["epoch_length_s"])
+            )
+            bounty_cap = min(
+                int(parsed["max_slots"]) * epochs * len(st["verifiers"]),
+                MAX_ESCROW_VOUCHERS_PER_BOUNTY,
+            )
+        except (BountyEventError, KeyError, TypeError, ValueError):
+            return None
+        return oev, parsed, st, pk_to_v, list(pk_to_v.values()), bounty_cap
+
+    def ingest_voucher_events(
+        self, events: Iterable[Event], *, now: int | None = None
+    ) -> IngestStats:
+        stats = IngestStats()
+        ts_now = self._now_int() if now is None else int(now)
+        offer_cache: dict[str, Any] = {}
+        rows_cache: dict[tuple[int, str, str, str], list[dict[str, Any]]] = {}
+        gc_ran = False
+        for ev in events:
+            try:
+                if not isinstance(ev, Event):
+                    stats.rejected += 1
+                    continue
+                if ev.kind != KIND_BOUNTY_VOUCHER:
+                    stats.dropped_kind += 1
+                    continue
+                d_tag = get_d_tag(ev)
+                if not isinstance(d_tag, str):
+                    stats.rejected += 1
+                    continue
+                if not d_tag.startswith("voucher:"):
+                    continue
+                if (
+                    serialized_event_bytes(ev) > MAX_VOUCHER_EVENT_BYTES
+                    or (m_d := _VOUCHER_D_RE.match(d_tag)) is None
+                ):
+                    stats.rejected += 1
+                    continue
+                bid, seeder_low, cum_int = m_d.group(1), m_d.group(2), int(m_d.group(3))
+                if cum_int >= (1 << 256):
+                    stats.rejected += 1
+                    continue
+                if bid not in offer_cache:
+                    offer_cache[bid] = self._load_voucher_offer(bid)
+                if (entry := offer_cache[bid]) is None:
+                    stats.rejected += 1
+                    continue
+                offer_ev, offer, esc_st, pk_to_v, auth_vs, bounty_cap = entry
+                if (v_addr := pk_to_v.get(ev.pubkey.lower())) is None:
+                    stats.rejected += 1
+                    continue
+                cid, contract, bid32, thresh = (
+                    int(esc_st["chain_id"]),
+                    str(esc_st["contract"]),
+                    str(esc_st["bounty_id_bytes32"]),
+                    int(esc_st["threshold"]),
+                )
+                rkey = (cid, contract.lower(), bid32.lower(), seeder_low)
+                if rkey not in rows_cache:
+                    rows_cache[rkey] = self.store.list_escrow_vouchers(
+                        chain_id=cid, contract=contract, bounty_id_bytes32=bid32, seeder=seeder_low
+                    )
+                s_rows = rows_cache[rkey]
+                q_ms = select_claimable_milestone(
+                    s_rows, authorized_verifiers=auth_vs, threshold=thresh
+                )
+                if q_ms is not None and cum_int <= int(q_ms["cumulative_amount"]):
+                    continue
+                v_low = v_addr.lower()
+                if any(
+                    str(r.get("verifier") or "").lower() == v_low
+                    and int(r["cumulative"]) == cum_int
+                    for r in s_rows
+                ):
+                    continue
+                if (
+                    self.store.count_escrow_vouchers(
+                        chain_id=cid, contract=contract, bounty_id_bytes32=bid32
+                    )
+                    >= bounty_cap
+                ):
+                    stats.dropped_cap += 1
+                    continue
+                if self.store.count_escrow_vouchers() >= MAX_DB_ESCROW_VOUCHERS:
+                    if not gc_ran:
+                        gc_ran = True
+                        self._gc_stale_escrow_vouchers(ts_now)
+                        rows_cache.clear()
+                    if self.store.count_escrow_vouchers() >= MAX_DB_ESCROW_VOUCHERS:
+                        stats.dropped_cap += 1
+                        continue
+                body = verify_bounty_voucher(ev, offer=offer, sponsor_pubkey=offer_ev.pubkey)
+                inserted = self.store.insert_escrow_voucher(
+                    chain_id=int(body["chain_id"]),
+                    contract=str(body["contract"]),
+                    bounty_id_bytes32=str(body["bounty_id_bytes32"]),
+                    seeder=str(body["seeder"]),
+                    verifier=str(body["verifier"]),
+                    cumulative=str(body["cumulative_amount"]),
+                    sig=str(body["signature"]),
+                    event_id=ev.id,
+                    seen_at=float(ts_now),
+                    through_epoch=int(body["through_epoch"]),
+                    bounty_id=str(body["bounty_id"]),
+                    verifier_pubkey=ev.pubkey,
+                )
+                if inserted:
+                    stats.accepted += 1
+                cur_rows = rows_cache.get(rkey)
+                if cur_rows is None:
+                    cur_rows = self.store.list_escrow_vouchers(
+                        chain_id=cid, contract=contract, bounty_id_bytes32=bid32, seeder=seeder_low
+                    )
+                    rows_cache[rkey] = cur_rows
+                elif inserted:
+                    cur_rows.append(
+                        {
+                            "verifier": str(body["verifier"]),
+                            "cumulative": str(body["cumulative_amount"]),
+                            "sig": str(body["signature"]),
+                            "through_epoch": int(body["through_epoch"]),
+                        }
+                    )
+                new_q = select_claimable_milestone(
+                    cur_rows, authorized_verifiers=auth_vs, threshold=thresh
+                )
+                if new_q is not None:
+                    q_cum = int(new_q["cumulative_amount"])
+                    if (
+                        self.store.delete_escrow_vouchers_below(
+                            chain_id=cid,
+                            contract=contract,
+                            bounty_id_bytes32=bid32,
+                            seeder=seeder_low,
+                            cumulative=q_cum,
+                        )
+                        > 0
+                    ):
+                        rows_cache[rkey] = [r for r in cur_rows if int(r["cumulative"]) >= q_cum]
+            except (BountyEventError, KeyError, TypeError, ValueError, RecursionError):
+                stats.rejected += 1
         return stats
 
     async def sync_once(
@@ -1746,6 +2187,9 @@ class CatalogIndexer:
             [],
             0,
         )
+        voucher_evs: list[Event] = []
+        voucher_ok = 0
+        voucher_progressed = False
 
         async with RelayPool(
             self.config.relays,
@@ -1788,7 +2232,6 @@ class CatalogIndexer:
                 total_charged += charged
                 if charged > rem_ev:
                     cycle_budget_hit = True
-                if trunc or charged > rem_ev:
                     res.truncated = True
                 take = [ev for ev, _ in items[:rem_ev]]
                 rem_ev = max(0, rem_ev - charged)
@@ -1808,6 +2251,7 @@ class CatalogIndexer:
                     cutoff_ts = []
                 last_stream_primary_ok = primary_ok
 
+                trunc_handled = False
                 if primary_ok:
                     returned_ids = frozenset(ev.id for ev in take)
                     next_ts = (
@@ -1826,13 +2270,16 @@ class CatalogIndexer:
                         if (not any_cutoff) or stop_hit:
                             self._backfill_until.pop(stream_key, None)
                             self._backfill_stop_ids.pop(stream_key, None)
+                            trunc_handled = any_cutoff
                         elif next_ts is not None and next_ts < prev_until:
                             self._backfill_until[stream_key] = next_ts
+                            trunc_handled = True
                         elif prev_until <= 0:
                             self._backfill_until.pop(stream_key, None)
                             self._backfill_stop_ids.pop(stream_key, None)
                         else:
                             self._backfill_until[stream_key] = prev_until - 1
+                            trunc_handled = True
                     else:
                         self._primary_head_seen.add(stream_key)
                         prev_head = self._stream_head_ids.get(stream_key)
@@ -1853,13 +2300,17 @@ class CatalogIndexer:
                                         else prev_head
                                     )
                                     backfill_progressed = True
+                                trunc_handled = True
                             else:
                                 self._stream_head_incomplete.add(stream_key)
                                 unhandled_trunc = True
+                                res.truncated = True
                         else:
                             self._stream_head_incomplete.add(stream_key)
                         if take:
                             self._stream_head_ids[stream_key] = returned_ids
+                if trunc and not trunc_handled:
+                    res.truncated = True
                 return take
 
             # M10 D3: Sync Kind 33012 curator trust policy FIRST so effective ignore/creator/crawler
@@ -1871,7 +2322,7 @@ class CatalogIndexer:
                         {
                             "kinds": [KIND_CURATOR_DOC],
                             "authors": list(self._curators),
-                            "#d": [CURATOR_TRUST_D],
+                            "#d": [CURATOR_TRUST_D, CURATOR_REVIEW_D],
                             "limit": max(32, len(self._curators) * 4),
                         }
                     ],
@@ -1914,6 +2365,7 @@ class CatalogIndexer:
                 if not self._unignore_kinds_remaining:
                     self._pending_unignore_authors.clear()
                     self._save_meta_pubkey_set("pending_unignore_authors", ())
+                    self._stream_head_incomplete.add(_VOUCHER_STREAM_KEY)
 
             # H2: Finish Kind 33005 offer backfill before dependent child backfill.
             offer_key = ("tag", KIND_BOUNTY_OFFER)
@@ -1931,6 +2383,7 @@ class CatalogIndexer:
                 for kind in _CHILD_BOUNTY_KINDS:
                     self._stream_head_incomplete.add(("tag", kind))
                     self._stream_head_incomplete.add(("sponsor", kind))
+                self._stream_head_incomplete.add(_VOUCHER_STREAM_KEY)
 
             all_sponsors = sorted(
                 set(self.store.catalog_distinct_sponsors(limit=self.config.max_db_bounties))
@@ -1994,21 +2447,68 @@ class CatalogIndexer:
                 ) % len(all_sponsors)
             self._sync_cycle_idx += 1
 
+            if offer_key in self._primary_head_seen and offer_key not in self._backfill_until:
+                saved_state = (
+                    rem_ev,
+                    rem_b,
+                    max_ok,
+                    total_charged,
+                    cycle_budget_hit,
+                    unhandled_trunc,
+                    backfill_progressed,
+                    res.truncated,
+                    res.fetched,
+                    res.bytes_received,
+                )
+                rem_ev = self.config.max_events_per_query * len(self.config.relays)
+                rem_b = self.config.max_bytes_per_query
+                max_ok = 0
+                backfill_progressed = False
+                try:
+                    voucher_evs = await _run_stream(
+                        _VOUCHER_STREAM_KEY,
+                        {"kinds": [KIND_BOUNTY_VOUCHER], "#t": [NOSTR_BOUNTY_TAG]},
+                    )
+                except Exception as exc:
+                    _LOG.warning("voucher stream query failed: %s", type(exc).__name__)
+                finally:
+                    voucher_ok = max_ok
+                    voucher_progressed = backfill_progressed
+                    (
+                        rem_ev,
+                        rem_b,
+                        max_ok,
+                        total_charged,
+                        cycle_budget_hit,
+                        unhandled_trunc,
+                        backfill_progressed,
+                        res.truncated,
+                        res.fetched,
+                        res.bytes_received,
+                    ) = saved_state
+
         ingest_stats = (
-            await run_sync_work(self.ingest_events, all_evs)
+            await run_sync_work(self.ingest_events, all_evs, _refresh_guard=False)
             if run_sync_work is not None
-            else self.ingest_events(all_evs)
+            else self.ingest_events(all_evs, _refresh_guard=False)
         )
         if max(res.fetched, total_charged) > 0:
             self._cold_sync_saw_events = True
         res.backfill_pending = self.has_backfill_pending()
         res.made_progress = max_ok > 0 and backfill_progressed
+        res.voucher_backfill_pending = _VOUCHER_STREAM_KEY in self._backfill_until
+        res.voucher_made_progress = voucher_ok > 0 and voucher_progressed
         res.ok_relays, res.stats = max_ok, ingest_stats
         self.last_sync_at, self.relays_ok, self.last_sync_truncated = (
             self._clock(),
             max_ok,
             res.truncated,
         )
+        if self._initial_sync_complete:
+            if run_sync_work is not None:
+                await run_sync_work(self.refresh_catalog_guard)
+            else:
+                self.refresh_catalog_guard()
         if (
             not self._initial_sync_complete
             and curator_ran_ok
@@ -2024,6 +2524,16 @@ class CatalogIndexer:
                 await run_sync_work(self._maybe_mark_initial_sync_complete)
             else:
                 self._maybe_mark_initial_sync_complete()
+        if voucher_evs:
+            try:
+                for i in range(0, len(voucher_evs), VOUCHER_INGEST_CHUNK):
+                    chunk = voucher_evs[i : i + VOUCHER_INGEST_CHUNK]
+                    if run_sync_work is not None:
+                        await run_sync_work(self.ingest_voucher_events, chunk)
+                    else:
+                        self.ingest_voucher_events(chunk)
+            except Exception as exc:
+                _LOG.warning("voucher ingest failed: %s", type(exc).__name__)
         return res
 
     def _match_offer_releases(
@@ -2038,6 +2548,7 @@ class CatalogIndexer:
         )
         matched: list[tuple[str, str, str]] = []
         primary_meta: dict[str, Any] | None = None
+        saw_blocked_dataset = False
         for r in rows:
             if str(r["revision"]) != revision:
                 continue
@@ -2045,17 +2556,39 @@ class CatalogIndexer:
                 continue
             if str(r.get("manifest_digest") or "") != want_digest:
                 continue
+            row_asset = str(r.get("asset_type") or "model")
+            if row_asset == "dataset":
+                if int(r.get("visible") or 0) != 1 or not dataset_row_eligible(
+                    "dataset",
+                    r.get("license_open"),
+                    r.get("pubkey"),
+                    trusted_crawlers=self._static_trusted_crawlers,
+                ):
+                    saw_blocked_dataset = True
+                    continue
+            elif int(r.get("visible") if r.get("visible") is not None else 1) != 1:
+                continue
             repo_str = str(r["repo"])
             key = (str(r["pubkey"]), repo_str, revision)
             if key not in matched:
                 matched.append(key)
                 if primary_meta is None:
                     hf_repo = r.get("hf_repo")
-                    hf_ok = bool(
-                        isinstance(hf_repo, str) and hf_repo and not contains_openface(hf_repo)
-                    ) or ("/" not in repo_str)
+                    hf_ok = (
+                        False
+                        if row_asset == "dataset"
+                        else (
+                            bool(
+                                isinstance(hf_repo, str)
+                                and hf_repo
+                                and not contains_openface(hf_repo)
+                            )
+                            or ("/" not in repo_str)
+                        )
+                    )
                     tb_val = r.get("total_bytes")
                     primary_meta = {
+                        "asset_type": row_asset,
                         "total_bytes": int(tb_val) if tb_val is not None else 0,
                         "file_count": int(r.get("file_count") or 0),
                         "license": scrub_text(str(r.get("license") or ""), max_len=128)
@@ -2063,6 +2596,8 @@ class CatalogIndexer:
                         "verified": bool(r["verified"]),
                         "hf_endpoint_supported": hf_ok,
                     }
+        if not matched and saw_blocked_dataset:
+            return [], {"_dataset_blocked": True}
         return matched, primary_meta
 
     def _aggregate_bounty_children(
@@ -2362,6 +2897,19 @@ class CatalogIndexer:
                     primary_meta,
                 )
 
+        if primary_meta is not None and primary_meta.get("_dataset_blocked"):
+            return None
+        is_ds_match = bool(
+            matched_releases
+            and primary_meta is not None
+            and primary_meta.get("asset_type") == "dataset"
+        )
+        if is_dataset_repo(offer.get("repo")) or offer_ev.id in self._dataset_offer_event_ids:
+            if not is_ds_match:
+                return None
+        elif not matched_releases and len(btmh) == 64 and btmh in self.store.dataset_only_btmhs():
+            return None
+
         slots_filled = int(agg["slots_filled"])
         assigned_indices: frozenset[int] = agg.get("assigned_indices", frozenset())
         revoked_slots_agg: tuple[tuple[int, int], ...] = agg.get("revoked_slots", ())
@@ -2505,6 +3053,7 @@ class CatalogIndexer:
         m_repo = matched_releases[0][1] if matched_releases else None
         item: dict[str, Any] = {
             "bounty_id": bid,
+            "asset_type": "dataset" if is_ds_match else "model",
             "sponsor_pubkey": sponsor_pk,
             "sponsor_npub": safe_npub(sponsor_pk),
             "sponsor_featured": sponsor_pk in self._featured_pubkeys,
@@ -2567,11 +3116,15 @@ class CatalogIndexer:
                     "slots": agg["public_slots"],
                     "recent_attestations": agg["public_atts"][:50],
                     "settlements": agg["public_sets"],
-                    "enrol_command": enrol_cmd,
-                    "serve_command": f"{APP_NAME} bounty serve {shlex.quote(bid)} --watch",
+                    "enrol_command": None if is_ds_match else enrol_cmd,
+                    "serve_command": (
+                        None
+                        if is_ds_match
+                        else f"{APP_NAME} bounty serve {shlex.quote(bid)} --watch"
+                    ),
                     "claim_command": (
                         f"{APP_NAME} bounty claim {shlex.quote(bid)} --rpc-url <your-rpc-url>"
-                        if escrow_obj is not None
+                        if (escrow_obj is not None and not is_ds_match)
                         else None
                     ),
                     "verify_funding_command": (
@@ -2580,6 +3133,16 @@ class CatalogIndexer:
                         else None
                     ),
                     "illustrative": self.config.mode == "demo",
+                    **(
+                        {
+                            "pull_command": (
+                                f"{APP_NAME} pull {shlex.quote(f'{m_npub}/{m_repo}')} "
+                                f"--revision {shlex.quote(revision)}"
+                            )
+                        }
+                        if is_ds_match and m_npub and m_repo
+                        else {}
+                    ),
                 }
             )
         return item, matched_releases
@@ -2605,7 +3168,8 @@ class CatalogIndexer:
         open_id_by_release: dict[tuple[str, str, str], str] = {}
         act_b: dict[str, Decimal] = {}
         set_b: dict[str, Decimal] = {}
-        act_n = open_n = full_n = open_slots = set_n = 0
+        model_n = act_n = open_n = full_n = open_slots = set_n = 0
+        all_open_n = all_full_n = all_set_n = 0
         next_exp = ts_now + _BOUNTY_CACHE_TTL_S
 
         child_fps = self.store.catalog_bounty_child_fingerprints()
@@ -2621,7 +3185,12 @@ class CatalogIndexer:
             for oev in offer_batch:
                 d_bid = get_d_tag(oev) or ""
                 cov_flags = cov_map.get(d_bid, (False, False, False))
-                proj_ckey = (oev.id, child_fps.get(d_bid, (0, 0)), cov_flags, manifest_fp)
+                proj_ckey = (
+                    oev.id,
+                    child_fps.get(d_bid, (0, 0)),
+                    cov_flags,
+                    manifest_fp,
+                )
                 rev_edges: list[int] = []
                 proj = self._project_bounty(
                     oev,
@@ -2654,21 +3223,29 @@ class CatalogIndexer:
                     and (isinstance(b.get("escrow"), dict) or not b["coverage_incomplete"])
                 )
                 is_live = b["status"] in ("active", "full")
-                if is_live:
-                    act_n += 1
-                    act_b[ca] = act_b.get(ca, Decimal(0)) + Decimal(b["budget"])
                 if is_open:
-                    open_n += 1
-                    open_slots += int(b["slots_remaining"])
+                    all_open_n += 1
                 elif b["status"] == "full":
-                    full_n += 1
+                    all_full_n += 1
                 if b["status"] == "settled":
-                    set_n += 1
-                if (
-                    self.config.mode == "demo"
-                    and (sa := Decimal(b["settlements_summary"]["total_amount"])) > 0
-                ):
-                    set_b[ca] = set_b.get(ca, Decimal(0)) + sa
+                    all_set_n += 1
+                if b["asset_type"] != "dataset":
+                    model_n += 1
+                    if is_live:
+                        act_n += 1
+                        act_b[ca] = act_b.get(ca, Decimal(0)) + Decimal(b["budget"])
+                    if is_open:
+                        open_n += 1
+                        open_slots += int(b["slots_remaining"])
+                    elif b["status"] == "full":
+                        full_n += 1
+                    if b["status"] == "settled":
+                        set_n += 1
+                    if (
+                        self.config.mode == "demo"
+                        and (sa := Decimal(b["settlements_summary"]["total_amount"])) > 0
+                    ):
+                        set_b[ca] = set_b.get(ca, Decimal(0)) + sa
                 seen_repos: set[tuple[str, str]] = set()
                 for pk, repo, rev in releases:
                     bounties_by_release.setdefault((pk, repo, rev), []).append(b)
@@ -2699,11 +3276,15 @@ class CatalogIndexer:
             total_by_repo=total_by_repo,
             bounties_by_release=bounties_by_release,
             open_id_by_release=open_id_by_release,
+            model_count=model_n,
             active_count=act_n,
             open_count=open_n,
             full_count=full_n,
             open_slots=open_slots,
             settled_count=set_n,
+            all_open_count=all_open_n,
+            all_full_count=all_full_n,
+            all_settled_count=all_set_n,
             active_budgets={k: format_decimal(v) for k, v in sorted(act_b.items())},
             settled_totals={k: format_decimal(v) for k, v in sorted(set_b.items())},
         )
@@ -2807,6 +3388,7 @@ class CatalogIndexer:
         *,
         rev: str | None = None,
         allow_main_fallback: bool = True,
+        asset_type: str = "model",
     ) -> (
         tuple[
             dict[str, Any],
@@ -2819,20 +3401,25 @@ class CatalogIndexer:
         ]
         | None
     ):
-        revs = self.store.catalog_get_repo_manifests(pubkey, repo)
+        revs = self.store.catalog_get_repo_manifests(pubkey, repo, asset_type=asset_type)
         if not revs:
             return None
         refs_tags = self.store.get_refs_and_tags(pubkey, repo)
         raw_refs, raw_tags = refs_tags if refs_tags else ({}, {})
         refs_map, tags_map = _sanitize_hex40_map(raw_refs), _sanitize_hex40_map(raw_tags)
         by_rev = {str(r["revision"]): r for r in revs}
-        main_target = refs_map.get("main")
-        main_miss, missing_target = False, None
 
         def _fetch_exact(target_rev: str) -> dict[str, Any] | None:
             return by_rev.get(target_rev) or self.store.catalog_get_repo_manifest_row(
-                pubkey, repo, target_rev
+                pubkey, repo, target_rev, asset_type=asset_type
             )
+
+        if asset_type == "dataset":
+            refs_map = {k: v for k, v in refs_map.items() if _fetch_exact(v) is not None}
+            tags_map = {k: v for k, v in tags_map.items() if _fetch_exact(v) is not None}
+
+        main_target = refs_map.get("main")
+        main_miss, missing_target = False, None
 
         if rev:
             is_hex40 = bool(_HEX40_RE.match(rev))
@@ -2969,7 +3556,10 @@ class CatalogIndexer:
             if cached is not None:
                 return cached
             raw_json = self.store.catalog_get_manifest_json(
-                str(row["pubkey"]), str(row["repo"]), str(row["revision"])
+                str(row["pubkey"]),
+                str(row["repo"]),
+                str(row["revision"]),
+                asset_type=str(row.get("asset_type") or "model"),
             )
             if not raw_json:
                 return False
@@ -3116,13 +3706,15 @@ class CatalogIndexer:
         added_at, is_new = _freshness_fields(
             int(raw_added if raw_added is not None else row["created_at"]), now_int=now_int
         )
+        ver_claim = self.verified_claim_for(pk)
         return {
             "pubkey": pk,
             "npub": npub,
             "featured": pk in self._featured_pubkeys,
             "verified_creator": self._verified_creators.get(pk),
             "publisher_official": is_official_pubkey(pk),
-            "publisher_domain": self.verified_domain_for(pk),
+            "publisher_domain": ver_claim if ver_claim and "@" not in ver_claim else None,
+            "publisher_nip05": ver_claim if ver_claim and "@" in ver_claim else None,
             "repo": repo,
             "revision": str(row["revision"]),
             "revisions_count": int(row.get("rev_count", 1)),
@@ -3171,6 +3763,7 @@ class CatalogIndexer:
             ),
             "bounty_count": 0 if is_ext_v1 else snap.total_by_repo.get(rk, 0),
             **swarm,
+            "tracker_completed": row.get("tracker_completed"),
             "created_at": int(row.get("latest_created_at", row["created_at"])),
             "added_at": added_at,
             "is_new": is_new,
@@ -3187,8 +3780,8 @@ class CatalogIndexer:
         """Return the effective set of ignored publisher pubkeys."""
         return self._ignored_pubkeys
 
-    def verified_domain_for(self, pubkey: str) -> str | None:
-        """Return the verified domain for *pubkey*, or None for official/ignored/unverified keys."""
+    def verified_claim_for(self, pubkey: str) -> str | None:
+        """Return the verified badge claim for *pubkey*, or None for official/ignored/unverified keys."""
         if not isinstance(pubkey, str) or not pubkey:
             return None
         pk = pubkey.lower()
@@ -3196,18 +3789,25 @@ class CatalogIndexer:
             return None
         return self._publisher_domains.get(pk)
 
+    def verified_domain_for(self, pubkey: str) -> str | None:
+        """Return the verified root domain for *pubkey*, or None for named/official/ignored/unverified keys."""
+        claim = self.verified_claim_for(pubkey)
+        if claim is None or "@" in claim:
+            return None
+        return claim
+
     def set_publisher_domains(self, mapping: Mapping[str, str]) -> bool:
-        """Replace the active verified publisher domain map and invalidate caches if changed."""
+        """Replace the active verified publisher claim map and invalidate caches if changed."""
         clean: dict[str, str] = {}
-        for raw_pk, raw_dom in mapping.items():
-            if not isinstance(raw_pk, str) or not isinstance(raw_dom, str):
+        for raw_pk, raw_claim in mapping.items():
+            if not isinstance(raw_pk, str) or not isinstance(raw_claim, str):
                 continue
             pk = raw_pk.strip().lower()
             if not pk or is_official_pubkey(pk) or pk in self._ignored_pubkeys:
                 continue
-            dom = parse_root_claim(f"_@{raw_dom}")
-            if dom is not None:
-                clean[pk] = dom
+            claim = parse_badge_claim(raw_claim)
+            if claim is not None:
+                clean[pk] = claim
         if clean == self._publisher_domains:
             return False
         self._publisher_domains = clean
@@ -3312,12 +3912,16 @@ class CatalogIndexer:
             **overview,
             "scrape_enabled": bool(self.config.mode == "live" and self.config.scrape_enabled),
             "server_time": int(ts_now),
-            "bounties": len(snap.items),
+            "bounties": snap.model_count,
+            "all_bounties": len(snap.items),
             "active_bounties": snap.active_count,
             "open_bounties": snap.open_count,
+            "all_open_bounties": snap.all_open_count,
             "full_bounties": snap.full_count,
+            "all_full_bounties": snap.all_full_count,
             "open_slots": snap.open_slots,
             "settled_bounties": snap.settled_count,
+            "all_settled_bounties": snap.all_settled_count,
             "active_budgets_by_asset": dict(snap.active_budgets),
             "settled_totals_by_asset": dict(snap.settled_totals),
             "featured_npubs": list(featured_npubs),
@@ -3350,13 +3954,17 @@ class CatalogIndexer:
         key = self.home_cache_key()
         escrow_only = self.config.mode != "demo"
         counts = self.store.catalog_stats_counts(
-            escrow_only=escrow_only, allow_loopback=self.config.allow_loopback
+            escrow_only=escrow_only,
+            allow_loopback=self.config.allow_loopback,
+            exclude_offer_event_ids=self._all_dataset_offer_event_ids,
+            small_release_max_bytes=self.config.small_release_max_bytes,
         )
         stale_edges: list[float] = []
         overview = self.store.catalog_overview_counts(
             now=ts_now,
             stale_after_s=self.config.scrape_stale_after_s,
             next_stale_out=stale_edges,
+            small_release_max_bytes=self.config.small_release_max_bytes,
         )
         snap = self._get_bounty_snapshot()
         expires_at = self._home_cache_expires_at(ts_now)
@@ -3369,21 +3977,55 @@ class CatalogIndexer:
         self._overview_cache = entry
         return self._materialize_overview(entry, ts_now=ts_now)
 
+    def catalog_guard_snapshot(self) -> dict[str, Any] | None:
+        """Return cached aggregate /healthz.catalog_guard snapshot without running SQL."""
+        snap = self._catalog_guard_snapshot
+        return dict(snap) if snap is not None else None
+
+    def refresh_catalog_guard(self, *, now: float | None = None) -> dict[str, Any] | None:
+        """Recompute and cache the aggregate /healthz.catalog_guard snapshot (D4)."""
+        if (
+            self.config.mode == "demo"
+            or not self.is_ready()
+            or self.has_backfill_pending()
+            or self.last_sync_truncated
+            or (self.config.relays and self.last_sync_at is not None and self.relays_ok <= 0)
+        ):
+            self._catalog_guard_snapshot = None
+            return None
+        ts_now = int(float(self._clock()) if now is None else float(now))
+        burst_exempt = official_pubkeys() | self._trusted_crawlers | self._featured_pubkeys
+        snap = self.store.catalog_guard_stats(
+            now=ts_now,
+            include_blocked=bool(self.config.verify_publisher_domains),
+            burst_exempt_pubkeys=burst_exempt,
+            ignored_pubkeys=self._ignored_pubkeys,
+        )
+        self._catalog_guard_snapshot = snap
+        return dict(snap)
+
     def get_health(self) -> dict[str, Any]:
         """Lightweight SQL-only health check (zero bounty child scans or Schnorr verification, F2)."""
         escrow_only = self.config.mode != "demo"
         counts = self.store.catalog_stats_counts(
-            escrow_only=escrow_only, allow_loopback=self.config.allow_loopback
+            escrow_only=escrow_only,
+            allow_loopback=self.config.allow_loopback,
+            exclude_offer_event_ids=self._all_dataset_offer_event_ids,
         )
         ts_now = self._now_int()
         bounties_n = self.store.count_bounty_offers(
-            escrow_only=escrow_only, allow_loopback=self.config.allow_loopback
+            escrow_only=escrow_only,
+            allow_loopback=self.config.allow_loopback,
+            exclude_offer_event_ids=self._all_dataset_offer_event_ids,
         )
         active_n = self.store.catalog_count_active_bounty_offers(
-            ts_now, escrow_only=escrow_only, allow_loopback=self.config.allow_loopback
+            ts_now,
+            escrow_only=escrow_only,
+            allow_loopback=self.config.allow_loopback,
+            exclude_offer_event_ids=self._all_dataset_offer_event_ids,
         )
         cap_degraded = self._cap_hit or self.last_sync_stats.dropped_cap > 0
-        backfill_pending = bool(self._backfill_until)
+        backfill_pending = self._catalog_backfill_pending()
         relay_ok = (
             self.config.mode == "demo"
             or not self.config.relays
@@ -3407,6 +4049,7 @@ class CatalogIndexer:
                 "active_bounties": active_n,
                 "publishers": counts["publishers"],
             },
+            "catalog_guard": self.catalog_guard_snapshot(),
         }
 
     def _materialize_home_featured(
@@ -3500,6 +4143,7 @@ class CatalogIndexer:
         max_seeders: int | None = None,
         sort: str = "live_first",
         featured_only: bool = False,
+        include_small: bool = False,
         limit: int = 24,
         offset: int = 0,
     ) -> dict[str, Any]:
@@ -3507,6 +4151,7 @@ class CatalogIndexer:
         eff_sort = sort if sort in VALID_MODEL_SORTS else "live_first"
         eff_limit = max(1, min(int(limit), 100))
         eff_offset = max(0, min(int(offset), 10_000))
+        eff_small_max = None if include_small else self.config.small_release_max_bytes
         is_home_featured = (
             not q
             and not role
@@ -3518,6 +4163,7 @@ class CatalogIndexer:
             and live is None
             and fits_gb is None
             and max_seeders is None
+            and not include_small
             and eff_sort == "live_first"
             and eff_limit == 6
             and eff_offset == 0
@@ -3535,6 +4181,7 @@ class CatalogIndexer:
             and max_seeders == NEEDS_SEEDERS_MAX
             and eff_sort == "needs_seeders"
             and not featured_only
+            and not include_small
             and eff_limit == 3
             and eff_offset == 0
         )
@@ -3549,6 +4196,11 @@ class CatalogIndexer:
         key = self.home_cache_key()
         snap = self._get_bounty_snapshot()
         query_meta: dict[str, Any] | None = {} if is_needs_teaser else None
+        dl_totals = (
+            self.metrics.btih_totals()
+            if eff_sort == "downloads" and self.config.mode != "demo" and self.metrics is not None
+            else None
+        )
         rows, total = self.store.catalog_list_models(
             q=q,
             role=role,
@@ -3559,8 +4211,10 @@ class CatalogIndexer:
             verified=verified,
             live=live,
             max_variant_bytes=fits_threshold_bytes(fits_gb) if fits_gb is not None else None,
+            small_release_max_bytes=eff_small_max,
             max_seeders=max_seeders,
             sort=eff_sort,
+            download_totals=dl_totals,
             now=ts_now,
             stale_after_s=self.config.scrape_stale_after_s,
             featured_pubkeys=self._featured_pubkeys if featured_only else None,
@@ -3574,6 +4228,7 @@ class CatalogIndexer:
         raw_facets = self.store.catalog_model_facets(
             trusted_external_pubkeys=self._trusted_external_pubkeys,
             official_registry_btihs=self._official_registry_btihs,
+            small_release_max_bytes=eff_small_max,
         )
         clean_lics = sorted(
             {scrub_text(lic, max_len=128) or UNSPECIFIED_LICENSE for lic in raw_facets["licenses"]},
@@ -3599,6 +4254,7 @@ class CatalogIndexer:
             else:
                 _, fresh_total = self.store.catalog_list_models(
                     verified=True,
+                    small_release_max_bytes=eff_small_max,
                     max_seeders=1_000_000_000,
                     limit=1,
                     offset=0,
@@ -3657,6 +4313,7 @@ class CatalogIndexer:
             origin=origin,
             verified=True if capped else None,
             max_total_bytes=(int(max_gb) * 10**9) if capped else None,
+            small_release_max_bytes=self.config.small_release_max_bytes,
             sort="added",
             now=ts_now,
             stale_after_s=self.config.scrape_stale_after_s,
@@ -3759,6 +4416,7 @@ class CatalogIndexer:
         snap = self._get_bounty_snapshot()
         rows, _total = self.store.catalog_list_models(
             sort="added",
+            small_release_max_bytes=self.config.small_release_max_bytes,
             now=ts_now,
             stale_after_s=self.config.scrape_stale_after_s,
             trusted_external_pubkeys=self._trusted_external_pubkeys,
@@ -3803,7 +4461,7 @@ class CatalogIndexer:
             if fb_res is None:
                 return None
             feat = fb_res["items"]
-        if st.get("bounties", 0) > 0:
+        if st.get("all_bounties", st.get("bounties", 0)) > 0:
             snap = self._bounty_cache
             if (
                 snap is None
@@ -4058,6 +4716,8 @@ class CatalogIndexer:
             body,
             manifest_event_id=manifest_event_id,
             torrent_bytes=tor_bytes,
+            manifest_pubkey=pubkey,
+            trusted_crawlers=self._static_trusted_crawlers,
         )
         if not elig.eligible:
             return 400, {"error": elig.reason}
@@ -4085,6 +4745,8 @@ class CatalogIndexer:
                 torrent_bytes=tor_bytes,
                 slots=slots,
                 days=days,
+                manifest_pubkey=pubkey,
+                trusted_crawlers=self._static_trusted_crawlers,
             )
         except DonationRecipeError as exc:
             return 400, {"error": str(exc)}
@@ -4202,7 +4864,10 @@ class CatalogIndexer:
             bounties_rev = (
                 []
                 if is_ext_v1
-                else list(snap.bounties_by_release.get((pubkey, repo, str(base["revision"])), ()))
+                else [
+                    {k: v for k, v in b.items() if k != "asset_type"}
+                    for b in snap.bounties_by_release.get((pubkey, repo, str(base["revision"])), ())
+                ]
             )
             base["bounties"] = bounties_rev
             prev_don = base.get("donations") or {}
@@ -4357,7 +5022,12 @@ class CatalogIndexer:
             )
 
         bounties_rev = (
-            [] if is_ext_v1 else list(snap.bounties_by_release.get((pubkey, repo, revision), ()))
+            []
+            if is_ext_v1
+            else [
+                {k: v for k, v in b.items() if k != "asset_type"}
+                for b in snap.bounties_by_release.get((pubkey, repo, revision), ())
+            ]
         )
         if is_ext_v1:
             don_eligible, don_reason = False, "ext-btv1 releases are not eligible for donations"
@@ -4381,13 +5051,15 @@ class CatalogIndexer:
         )
 
         min_variant_bytes, variant_count = smallest_variant(files)
+        ver_claim = self.verified_claim_for(pubkey)
         detail: dict[str, Any] = {
             "pubkey": pubkey,
             "npub": npub,
             "featured": pubkey in self._featured_pubkeys,
             "verified_creator": self._verified_creators.get(pubkey),
             "publisher_official": is_official_pubkey(pubkey),
-            "publisher_domain": self.verified_domain_for(pubkey),
+            "publisher_domain": ver_claim if ver_claim and "@" not in ver_claim else None,
+            "publisher_nip05": ver_claim if ver_claim and "@" in ver_claim else None,
             "repo": repo,
             "revision": revision,
             "created_at": int(selected["created_at"]),
@@ -4502,6 +5174,315 @@ class CatalogIndexer:
             "files": files,
         }
 
+    # --- Dataset catalog queries, eligibility, and projection (MR2) ---
+
+    def _dataset_publisher_badge(self, pubkey: str) -> dict[str, Any]:
+        pk = pubkey.strip().lower() if isinstance(pubkey, str) else ""
+        if pk and any(
+            isinstance(k, str) and k.strip().lower() == pk
+            for k in dataset_policy.OFFICIAL_PUBKEYS_HEX
+        ):
+            return {"label": "ShardBee (official)", "independent": False, "domain": None}
+        domain = self.verified_claim_for(pk)
+        if pk and any(
+            isinstance(c, str) and c.strip().lower() == pk for c in self._static_trusted_crawlers
+        ):
+            return {"label": "Trusted crawler", "independent": False, "domain": domain}
+        return {"label": "Independent publisher", "independent": True, "domain": domain}
+
+    def dataset_torrent_allowed(
+        self, row: Mapping[str, Any], *, body: Mapping[str, Any] | None = None
+    ) -> bool:
+        """Return True iff the dataset is visible, open-licensed, signed by our keys, with verified torrent bytes."""
+        if (
+            str(row.get("asset_type") or "") != "dataset"
+            or int(row.get("visible") or 0) != 1
+            or not bool(row.get("verified"))
+            or not dataset_row_eligible(
+                "dataset",
+                row.get("license_open"),
+                row.get("pubkey"),
+                trusted_crawlers=self._static_trusted_crawlers,
+            )
+        ):
+            return False
+        btih, btmh = str(row.get("btih") or ""), str(row.get("btmh") or "")
+        if body is not None:
+            role = str(primary_torrent_entry(body).get("role", "own"))
+            return self._has_verified_torrent_cached(dict(body), btih=btih, btmh=btmh, role=role)
+        return self._has_verified_torrent_for_row(
+            dict(row), is_ext_v1=False, btih=btih, btmh=btmh, role=str(row.get("role") or "own")
+        )
+
+    def is_dataset_torrent_sha(self, sha64: str) -> bool:
+        """Return True when only datasets reference this torrent SHA-256."""
+        if not isinstance(sha64, str) or not _HEX64_RE.match(sha64):
+            return False
+        asset_types = self.store.get_torrent_sha_asset_types(sha64)
+        return "dataset" in asset_types and "model" not in asset_types
+
+    def _project_dataset_row(
+        self, row: dict[str, Any], *, now: float | None = None
+    ) -> dict[str, Any]:
+        ts_now = self._clock() if now is None else float(now)
+        pk, repo = str(row["pubkey"]), str(row["repo"])
+        raw_hf, raw_rows = row.get("hf_repo"), row.get("dataset_rows")
+        swarm = self._swarm_fields(
+            seeders=row.get("ss_seeders"),
+            leechers=row.get("ss_leechers"),
+            completed=row.get("ss_completed"),
+            checked_at=row.get("ss_checked_at"),
+            last_ok_at=row.get("ss_last_ok_at"),
+            trackers_ok=row.get("ss_trackers_ok"),
+            trackers_total=row.get("ss_trackers_total"),
+            now=ts_now,
+        )
+        status = swarm["swarm_status"]
+        known = status in ("live", "no_peers") and swarm["seeders"] is not None
+        lic_open = bool(row.get("license_open"))
+        return {
+            "asset_type": "dataset",
+            "npub": safe_npub(pk),
+            "name": strip_dataset_prefix(repo),
+            "repo": repo,
+            "revision": str(row["revision"]),
+            "hf_repo": scrub_text(raw_hf, max_len=MAX_REPO_LEN) or None
+            if isinstance(raw_hf, str) and raw_hf
+            else None,
+            "format": str(row.get("dataset_format") or ""),
+            "rows_declared": scrub_text(raw_rows, max_len=64) or None
+            if isinstance(raw_rows, str) and raw_rows
+            else None,
+            "total_bytes": int(row["total_bytes"]) if row.get("total_bytes") is not None else 0,
+            "file_count": int(row.get("file_count") or 0),
+            "license": scrub_text(row.get("license") or "", max_len=128) or UNSPECIFIED_LICENSE,
+            "license_open": lic_open,
+            "supported_by_shardbee": dataset_row_eligible(
+                "dataset", lic_open, pk, trusted_crawlers=self._static_trusted_crawlers
+            ),
+            "seeders": swarm["seeders"] if known else None,
+            "seeders_known": known,
+            "swarm_status": status,
+            "torrent_checked": bool(row.get("verified")),
+            "publisher": self._dataset_publisher_badge(pk),
+            "updated_at": int(row.get("latest_created_at", row["created_at"])),
+        }
+
+    def dataset_facets(self) -> dict[str, list[str]]:
+        raw = self.store.catalog_dataset_facets()
+        seen: set[str] = set()
+        clean_lics = [
+            c
+            for lic in raw["licenses"]
+            if (c := scrub_text(lic, max_len=128) or UNSPECIFIED_LICENSE) not in seen
+            and not seen.add(c)
+        ]
+        return {
+            "formats": [f for f in raw["formats"] if f in VALID_DATASET_FORMATS],
+            "licenses": clean_lics,
+        }
+
+    def list_datasets(
+        self,
+        *,
+        q: str = "",
+        dataset_format: str = "",
+        license_filter: str = "",
+        publisher_pubkey: str = "",
+        sort: str = "newest",
+        limit: int = 24,
+        offset: int = 0,
+        include_facets: bool = False,
+    ) -> dict[str, Any]:
+        ts_now = float(self._clock())
+        q_clean = q.strip()
+        if q_clean.lower().startswith(DATASET_REPO_PREFIX):
+            q_clean = q_clean[len(DATASET_REPO_PREFIX) :]
+        eff_fmt = dataset_format.strip().lower()
+        lic_low = license_filter.strip().lower()
+        lic_open = True if lic_low == "open" else (False if lic_low == "contested" else None)
+        eff_limit, eff_offset = max(1, min(int(limit), 100)), max(0, min(int(offset), 10_000))
+        rows, total = self.store.catalog_list_models(
+            asset_type="dataset",
+            q=q_clean,
+            dataset_format=eff_fmt if eff_fmt in VALID_DATASET_FORMATS else "",
+            license_open=lic_open,
+            license_spdx="" if lic_open is not None else license_filter.strip(),
+            pubkey=publisher_pubkey,
+            small_release_max_bytes=None,
+            sort=sort if sort in VALID_DATASET_SORTS else "newest",
+            now=ts_now,
+            stale_after_s=self.config.scrape_stale_after_s,
+            limit=eff_limit,
+            offset=eff_offset,
+        )
+        out: dict[str, Any] = {
+            "items": [self._project_dataset_row(r, now=ts_now) for r in rows],
+            "total": total,
+            "limit": eff_limit,
+            "offset": eff_offset,
+            "mode": self.config.mode,
+            "server_time": int(ts_now),
+        }
+        if include_facets:
+            out["facets"] = self.dataset_facets()
+        return out
+
+    def _load_dataset_body(
+        self, pubkey: str, repo: str, selected: Mapping[str, Any]
+    ) -> dict[str, Any] | None:
+        raw = selected.get("manifest_json") or self.store.catalog_get_manifest_json(
+            pubkey, repo, str(selected["revision"]), asset_type="dataset"
+        )
+        return json.loads(raw) if raw else None
+
+    def get_dataset(
+        self, pubkey: str, name: str, *, rev: str | None = None
+    ) -> dict[str, Any] | None:
+        ts_now = float(self._clock())
+        repo = f"{DATASET_REPO_PREFIX}{name}"
+        sel = self._select_revision_row(
+            pubkey, repo, rev=rev, allow_main_fallback=False, asset_type="dataset"
+        )
+        if sel is None:
+            return None
+        selected, revs, refs_map, tags_map, main_target, _, _ = sel
+        body = self._load_dataset_body(pubkey, repo, selected)
+        if body is None:
+            return None
+        npub, revision = safe_npub(pubkey), str(selected["revision"])
+        btih, btmh = str(selected["btih"]), str(selected["btmh"] or "")
+        files = [
+            {
+                "path": str(f["path"]),
+                "size": int(f["size"]),
+                "role": str(f.get("role", "")),
+                "sha256": str(f.get("sha256", "")),
+                "pieces_root": str(f["pieces_root"])
+                if isinstance(f.get("pieces_root"), str) and _HEX64_RE.match(f["pieces_root"])
+                else "",
+            }
+            for f in (body.get("files") or [])
+        ]
+        ds_meta = body.get("dataset") if isinstance(body.get("dataset"), dict) else {}
+        sk = ds_meta.get("skipped") if isinstance(ds_meta.get("skipped"), dict) else {}
+        ext = body.get("ext") if isinstance(body.get("ext"), dict) else {}
+        trackers = sanitize_trackers(body.get("trackers"))
+        base_row = {
+            **selected,
+            "total_bytes": sum(f["size"] for f in files),
+            "file_count": len(files),
+            "latest_created_at": int(selected["created_at"]),
+            "role": str(primary_torrent_entry(body).get("role", "own")),
+        }
+        if ss := self.store.get_swarm_stats(btih):
+            base_row.update(
+                {
+                    f"ss_{k}": ss.get(k)
+                    for k in (
+                        "seeders",
+                        "leechers",
+                        "completed",
+                        "checked_at",
+                        "last_ok_at",
+                        "trackers_ok",
+                        "trackers_total",
+                    )
+                }
+            )
+        detail = self._project_dataset_row(base_row, now=ts_now)
+        encoded_name = "/".join(quote(s, safe="") for s in detail["name"].split("/"))
+        torrent_url = (
+            f"/api/v1/datasets/{quote(npub, safe='')}/{encoded_name}/release.torrent?rev={quote(revision, safe='')}"
+            if self.dataset_torrent_allowed(base_row, body=body)
+            else None
+        )
+        detail.update(
+            {
+                "btih": btih,
+                "btmh": btmh,
+                "files": files,
+                "files_not_included": {
+                    "files": max(0, int(sk.get("files") or 0)),
+                    "bytes": max(0, int(sk.get("bytes") or 0)),
+                },
+                "magnet": build_magnet_uri(btih, btmh, repo, trackers),
+                "torrent_url": torrent_url,
+                "pull_command": f"{APP_NAME} pull {shlex.quote(f'{npub}/{repo}')} --revision {shlex.quote(revision)}",
+                "load_snippet": dataset_load_snippet(files),
+                "revisions": [
+                    {
+                        "revision": str(r["revision"]),
+                        "created_at": int(r["created_at"]),
+                        "torrent_checked": bool(r["verified"]),
+                        "is_main": bool(main_target and str(r["revision"]) == main_target),
+                    }
+                    for r in revs
+                ],
+                "refs": refs_map,
+                "tags": tags_map,
+                "trackers": trackers,
+                "summary": scrub_text(
+                    ext.get("summary") or ext.get("description") or "", max_len=500
+                ),
+                "mode": self.config.mode,
+                "server_time": int(ts_now),
+            }
+        )
+        return detail
+
+    def get_dataset_torrent(
+        self, pubkey: str, name: str, *, rev: str | None = None
+    ) -> tuple[bytes, str, str] | None:
+        """Return (verified_verbatim_torrent_bytes, safe_filename, sha256) iff dataset_torrent_allowed."""
+        repo = f"{DATASET_REPO_PREFIX}{name}"
+        sel = self._select_revision_row(
+            pubkey, repo, rev=rev, allow_main_fallback=False, asset_type="dataset"
+        )
+        if sel is None or (body := self._load_dataset_body(pubkey, repo, sel[0])) is None:
+            return None
+        selected = sel[0]
+        if not self.dataset_torrent_allowed(selected, body=body):
+            return None
+        role = str(primary_torrent_entry(body).get("role", "own"))
+        raw = self._extract_verified_torrent(
+            body, btih=str(selected["btih"]), btmh=str(selected["btmh"]), role=role
+        )
+        if raw is None:
+            return None
+        return (
+            raw,
+            safe_torrent_filename(repo, str(selected["revision"])),
+            str(body["torrent_file"]["sha256"]).lower(),
+        )
+
+    def get_dataset_og_meta(self, pubkey: str, name: str, *, rev: str) -> dict[str, Any] | None:
+        if not _HEX40_RE.match(rev):
+            return None
+        repo = f"{DATASET_REPO_PREFIX}{name}"
+        selected = self.store.catalog_get_repo_manifest_row(pubkey, repo, rev, asset_type="dataset")
+        if selected is None or int(selected.get("visible") or 0) != 1:
+            return None
+        raw_rows = selected.get("dataset_rows")
+        return {
+            "asset_type": "dataset",
+            "npub": safe_npub(pubkey),
+            "name": strip_dataset_prefix(repo),
+            "repo": repo,
+            "revision": rev,
+            "format": str(selected.get("dataset_format") or ""),
+            "rows_declared": scrub_text(raw_rows, max_len=64) or None
+            if isinstance(raw_rows, str) and raw_rows
+            else None,
+            "license": scrub_text(selected.get("license") or "", max_len=128)
+            or UNSPECIFIED_LICENSE,
+            "file_count": int(selected.get("file_count") or 0),
+            "total_bytes": int(selected["total_bytes"])
+            if selected.get("total_bytes") is not None
+            else 0,
+            "publisher": self._dataset_publisher_badge(pubkey),
+        }
+
     def list_bounties(
         self,
         *,
@@ -4552,6 +5533,122 @@ class CatalogIndexer:
             },
         }
 
+    def list_seeder_claims(self, seeder_address: str) -> dict[str, Any]:
+        seeder = normalize_evm_address(seeder_address, require_checksum_if_mixed=True)
+        if self.config.mode == "demo":
+            return {
+                "mode": "demo",
+                "seeder_address": seeder,
+                "items": [],
+                "total": 0,
+                "limit": 100,
+                "expired_count": 0,
+                "synced_at": None,
+                "vouchers_syncing": False,
+            }
+        ts_now = self._now_int()
+        synced_at = int(self.last_sync_at) if self.last_sync_at is not None else None
+        vouchers_syncing = bool(self.config.relays) and (
+            _VOUCHER_STREAM_KEY not in self._primary_head_seen
+            or _VOUCHER_STREAM_KEY in self._backfill_until
+        )
+        rows = self.store.list_escrow_vouchers_by_seeder(seeder)
+        by_bid: dict[str, list[dict[str, Any]]] = {}
+        for row in rows:
+            bid = str(row.get("bounty_id") or "")
+            if bid:
+                by_bid.setdefault(bid, []).append(row)
+        items: list[dict[str, Any]] = []
+        expired_count = 0
+        snap = self._get_bounty_snapshot() if by_bid else None
+        for bid, v_rows in by_bid.items():
+            assert snap is not None
+            snap_item = snap.by_id.get(bid)
+            if snap_item is None:
+                continue
+            oev = self.store.catalog_get_bounty_offer(bid)
+            offer = _parse_stored_offer(oev) if oev is not None else None
+            esc_st = get_offer_settlement(offer) if offer is not None else None
+            if oev is None or offer is None or esc_st is None:
+                continue
+            chain_id = int(esc_st["chain_id"])
+            contract = str(esc_st["contract"])
+            bid32 = str(esc_st["bounty_id_bytes32"])
+            if (
+                chain_id not in MAINNET_ESCROW_CHAIN_IDS
+                or contract.lower() != SHARDBEE_ESCROW_CONTRACT_ADDRESS.lower()
+            ):
+                continue
+            chain_spec = get_chain_spec(chain_id)
+            tok_spec = resolve_token_by_address(chain_id, str(esc_st["token"]))
+            if chain_spec is None or tok_spec is None:
+                continue
+            matching = [
+                r
+                for r in v_rows
+                if int(r["chain_id"]) == chain_id
+                and str(r["contract"]).lower() == contract.lower()
+                and str(r["bounty_id_bytes32"]).lower() == bid32.lower()
+            ]
+            auth_vs = [
+                str(v["address"])
+                for v in (esc_st.get("verifiers") or ())
+                if isinstance(v, dict) and isinstance(v.get("address"), str)
+            ]
+            threshold = int(esc_st["threshold"])
+            ms = select_claimable_milestone(
+                matching, authorized_verifiers=auth_vs, threshold=threshold
+            )
+            if ms is None:
+                continue
+            claim_deadline = int(esc_st["claim_deadline"])
+            if ts_now > claim_deadline:
+                expired_count += 1
+                continue
+            cum_int = int(ms["cumulative_amount"])
+            esc_proj = snap_item.get("escrow") if isinstance(snap_item.get("escrow"), dict) else {}
+            items.append(
+                {
+                    "bounty_id": bid,
+                    "bounty_id_bytes32": bid32,
+                    "repo": snap_item["repo"],
+                    "model_npub": snap_item["model_npub"],
+                    "status": snap_item["status"],
+                    "claim_deadline": claim_deadline,
+                    "chain_id": chain_id,
+                    "chain_name": chain_spec.name,
+                    "chain_short_name": chain_spec.short_name,
+                    "explorer_url": (chain_spec.explorer_url or "").rstrip("/"),
+                    "contract": normalize_evm_address(contract, require_checksum_if_mixed=False),
+                    "token": tok_spec.address,
+                    "token_symbol": tok_spec.symbol,
+                    "token_decimals": tok_spec.decimals,
+                    "threshold": threshold,
+                    "verifier_count": len(auth_vs),
+                    "public_verifier": bool(esc_proj.get("public_verifier", False)),
+                    "milestone": {
+                        "cumulative_atomic": str(cum_int),
+                        "cumulative": format_atomic_amount(cum_int, tok_spec.decimals),
+                        "through_epoch": int(ms["through_epoch"]),
+                        "verifiers": list(ms["verifiers"]),
+                        "signatures": list(ms["signatures"]),
+                    },
+                    "calldata": "0x" + encode_claim(bid32, seeder, cum_int, ms["signatures"]).hex(),
+                }
+            )
+        items.sort(key=lambda it: (int(it["claim_deadline"]), str(it["bounty_id"])))
+        total = len(items)
+        return {
+            "mode": self.config.mode,
+            "seeder_address": seeder,
+            "items": items[:100],
+            "total": total,
+            "limit": 100,
+            "expired_count": expired_count,
+            "synced_at": synced_at,
+            "vouchers_syncing": vouchers_syncing,
+        }
+
     def get_bounty_detail(self, bounty_id: str) -> dict[str, Any] | None:
         if not isinstance(bounty_id, str) or not _BOUNTY_ID_RE.match(bounty_id):
             return None
@@ -4595,15 +5692,19 @@ class CatalogIndexer:
             pubkey,
             escrow_only=self.config.mode != "demo",
             allow_loopback=self.config.allow_loopback,
+            exclude_offer_event_ids=self._dataset_offer_event_ids,
         ):
             return None
-        m_res = self.list_models(publisher_pubkey=pubkey, limit=limit, offset=offset)
+        m_res = self.list_models(
+            publisher_pubkey=pubkey, include_small=True, limit=limit, offset=offset
+        )
+        d_res = self.list_datasets(publisher_pubkey=pubkey, limit=limit, offset=offset)
         _, ver_total = self.store.catalog_list_models(pubkey=pubkey, verified=True, limit=1)
         all_b = self._all_bounties(pubkey=pubkey)
         eff_lim, eff_off = max(1, min(int(limit), 100)), max(0, min(int(offset), 10_000))
         featured = pubkey in self._featured_pubkeys
         identity = publisher_identity(
-            pubkey, featured=featured, verified_domain=self.verified_domain_for(pubkey)
+            pubkey, featured=featured, verified_domain=self.verified_claim_for(pubkey)
         )
         return {
             "pubkey": pubkey,
@@ -4614,9 +5715,11 @@ class CatalogIndexer:
             "identity_note": identity["note"],
             "model_count": m_res["total"],
             "verified_model_count": ver_total,
+            "dataset_count": d_res["total"],
             "bounty_count": len(all_b),
             "active_bounty_count": sum(1 for b in all_b if b["status"] in ("active", "full")),
             "models": m_res["items"],
+            "datasets": d_res["items"],
             "bounties": all_b[eff_off : eff_off + eff_lim],
             "limit": eff_lim,
             "offset": eff_off,

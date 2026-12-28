@@ -323,6 +323,15 @@ class SeedboxEarner:
             )
         elif kind == "error":
             self._record_error(str(data.get("error_class") or "Exception"))
+        elif kind == "recovery":
+            self._emit(
+                "earn: recovery scan done "
+                f"registered={int(data.get('registered', 0))} "
+                f"cached={int(data.get('cached', 0))} "
+                f"waiting={int(data.get('waiting', 0))} "
+                f"failed={int(data.get('failed', 0))} "
+                f"cache_write_errors={int(data.get('cache_write_errors', 0))}"
+            )
 
     def is_enrolled(self, btmh: str) -> bool:
         return (
@@ -358,6 +367,7 @@ class SeedboxEarner:
             or row.get("completed_at") is None
             or str(row.get("btmh") or "").lower() != key
             or not sb._is_publisher_authorized(str(row.get("pubkey") or ""))
+            or not sb._is_row_eligible(row)
         ):
             return None
         if not require_engine:
@@ -394,6 +404,7 @@ class SeedboxEarner:
                     str(manifest.primary_torrent_entry(body).get("btmh") or "").lower() == btmh
                     and b_ev.manifest_digest(body) == want_dig
                     and sb._is_publisher_authorized(ev.pubkey)
+                    and sb._is_release_eligible(body, ev.pubkey)
                 )
             return False
 
@@ -440,10 +451,12 @@ class SeedboxEarner:
         body = manifest.verify_manifest_event(
             found_ev, torrent_bytes=raw_t, pinned_btmh=btmh, check_torrent_sha=False
         )
-        if b_ev.manifest_digest(body) != want_dig or not sb._is_publisher_authorized(
-            found_ev.pubkey
+        if (
+            b_ev.manifest_digest(body) != want_dig
+            or not sb._is_publisher_authorized(found_ev.pubkey)
+            or not sb._is_release_eligible(body, found_ev.pubkey)
         ):
-            raise ValueError("verified manifest mismatch")
+            raise ValueError("verified manifest mismatch or ineligible dataset")
         self.store.save_bounty_manifest(want_dig, btmh, found_ev, body)
         save_dir = sb._validate_contained_save_dir("hybrid", btmh, str(row["save_path"]))
         if require_pieces:
@@ -477,7 +490,7 @@ class SeedboxEarner:
             return False, "bounty offer has already ended"
         btmh = str(offer.get("btmh") or "").strip().lower()
         row = self._eligible_row(btmh, require_engine=True)
-        if row is None or self._sb is None:
+        if row is None or self._sb is None or not self._sb._is_row_eligible(row):
             return False, "release is no longer eligible for enrollment"
         try:
             save_dir = self._sb._validate_contained_save_dir("hybrid", btmh, str(row["save_path"]))
@@ -518,6 +531,7 @@ class SeedboxEarner:
             any_sponsor=False,
             trusted_sponsor=None,
             sponsor=None,
+            trusted_crawler=sorted(getattr(sb, "_trusted_crawlers", ())),
         )
         paths = ShardBeePaths(data_dir=self.earn_dir, config_dir=self.earn_dir)
         while not sb.shutdown_event.is_set():

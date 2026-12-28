@@ -6,6 +6,8 @@ import re
 from collections.abc import Iterable
 from typing import Any
 
+from shardbee.safety import SAFETENSORS_EXTENSIONS
+
 GIB = 1024**3
 
 _SHARD_RE = re.compile(r"\A(?P<base>.+)-(?P<i>\d{5})-of-(?P<n>\d{5})\Z", re.IGNORECASE)
@@ -255,7 +257,7 @@ def smallest_variant(files: Iterable[Any] | None) -> tuple[int | None, int]:
         folders = tuple(parts[:-1])
         if ext_low == "gguf":
             gguf.append((folders, stem, size))
-        elif ext_low == "safetensors":
+        elif f".{ext_low}" in SAFETENSORS_EXTENSIONS:
             safetensors.append((folders, stem, size))
         elif ext_low == "basalt":
             basalt.append((folders, stem, size))

@@ -1369,3 +1369,48 @@ def test_recovery_failure_reserves_capacity_reports_error_and_retries(
         asyncio.run(_run())
     finally:
         earner.close()
+
+
+def test_recovery_summary_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _clear_rpc_and_forbidden(monkeypatch)
+    _configure_donation_env(monkeypatch)
+    monkeypatch.setenv("SHARDBEE_RPC_BASE", f"http://{_LOOPBACK}:8545")
+    earner = SeedboxEarner.open(
+        argparse.Namespace(
+            earn=True,
+            once=False,
+            allow_primary_ip=False,
+            max_bounties=5,
+            payout_address=_VALID_PAYOUT,
+            endpoint=f"{_LOOPBACK}:6881",
+            allow_loopback=True,
+            forbid_bt_ip=[],
+            bt_listen=f"{_LOOPBACK}:6881",
+        ),
+        relays=(f"ws://{_LOOPBACK}:18080",),
+        state_dir=tmp_path / "ssd_rec_line",
+    )
+    try:
+        capsys.readouterr()
+        earner._on_progress(
+            "recovery",
+            {
+                "registered": 4,
+                "cached": 3,
+                "waiting": 1,
+                "failed": 0,
+                "cache_write_errors": 2,
+                "bounty_id": "secret-bid",
+                "path": "/var/secret/path",
+                "key_material": "secret-key-canary",
+            },
+        )
+        err = capsys.readouterr().err
+        assert (
+            err
+            == "earn: recovery scan done registered=4 cached=3 waiting=1 failed=0 cache_write_errors=2\n"
+        )
+    finally:
+        earner.close()

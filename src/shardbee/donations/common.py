@@ -19,7 +19,7 @@ import aiohttp
 from shardbee import safety
 from shardbee.bounty.donate_recipe import extract_inline_torrent_bytes
 from shardbee.catalog.indexer import read_torrent_blob_from_dir
-from shardbee.constants import TORRENT_BLOB_MAX_BYTES
+from shardbee.constants import DATASET_REPO_PREFIX, TORRENT_BLOB_MAX_BYTES
 from shardbee.evm import MAINNET_ESCROW_CHAIN_IDS, get_chain_by_slug, get_chain_spec
 from shardbee.manifest import primary_torrent_entry
 from shardbee.nostr.keys import KeyPair, decode_nip19, encode_npub
@@ -267,11 +267,21 @@ async def fetch_catalog_torrent_bytes(
         return None
     base = validate_catalog_base_url(catalog_url, allow_loopback=allow_loopback)
     npub = encode_npub(pubkey_hex)
-    encoded_repo = "/".join(quote(seg, safe="") for seg in repo_clean.split("/"))
-    url = (
-        f"{base}/api/v1/models/{quote(npub, safe='')}/{encoded_repo}/release.torrent"
-        f"?rev={quote(rev_clean, safe='')}"
-    )
+    if repo_clean.startswith(DATASET_REPO_PREFIX):
+        ds_name = repo_clean[len(DATASET_REPO_PREFIX) :]
+        if not ds_name:
+            return None
+        encoded_name = "/".join(quote(seg, safe="") for seg in ds_name.split("/"))
+        url = (
+            f"{base}/api/v1/datasets/{quote(npub, safe='')}/{encoded_name}/release.torrent"
+            f"?rev={quote(rev_clean, safe='')}"
+        )
+    else:
+        encoded_repo = "/".join(quote(seg, safe="") for seg in repo_clean.split("/"))
+        url = (
+            f"{base}/api/v1/models/{quote(npub, safe='')}/{encoded_repo}/release.torrent"
+            f"?rev={quote(rev_clean, safe='')}"
+        )
     p = urlsplit(url)
     host = p.hostname or ""
     ips = safety.resolve_url_ips(

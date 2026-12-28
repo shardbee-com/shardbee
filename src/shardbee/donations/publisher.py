@@ -65,6 +65,7 @@ from shardbee.constants import (
     KIND_MANIFEST,
     NOSTR_HUB_TAG,
 )
+from shardbee.dataset_policy import is_dataset_repo, release_eligible
 from shardbee.donations.common import (
     DEFAULT_CHAIN_CONFIRMATIONS,
     DEFAULT_PUBLISH_PACE_S,
@@ -134,6 +135,7 @@ class PublisherConfig:
     publish_pace_s: float = DEFAULT_PUBLISH_PACE_S
     require_bt_outgoing: bool = False
     allow_loopback: bool = False
+    trusted_crawlers: frozenset[str] = frozenset()
 
 
 class PublisherState:
@@ -543,6 +545,9 @@ class DonationPublisher:
             return False
         if is_ext_btv1_manifest(body):
             return False
+        ok_ds, _ = release_eligible(body, ev.pubkey, trusted_crawlers=self.config.trusted_crawlers)
+        if not ok_ds:
+            return False
         resolved = resolve_torrent_meta_safe(
             body,
             store=self.store,
@@ -556,6 +561,8 @@ class DonationPublisher:
             body,
             manifest_event_id=ev.id,
             meta=meta,
+            manifest_pubkey=ev.pubkey,
+            trusted_crawlers=self.config.trusted_crawlers,
         )
         if not elig.eligible:
             return False
@@ -677,6 +684,11 @@ class DonationPublisher:
             try:
                 m_ev = Event.from_dict(json.loads(str(full_row["event_json"])))
                 m_body = json.loads(m_ev.content)
+                ok_ds, _ = release_eligible(
+                    m_body, m_ev.pubkey, trusted_crawlers=self.config.trusted_crawlers
+                )
+                if not ok_ds:
+                    continue
                 quote = build_donation_offer_draft(
                     publisher_pubkey=self.publisher_key.pubkey_hex,
                     manifest_body=m_body,
@@ -692,6 +704,8 @@ class DonationPublisher:
                     check_eligibility=False,
                     slots=custom[0] if custom is not None else None,
                     days=custom[1] if custom is not None else None,
+                    manifest_pubkey=m_ev.pubkey,
+                    trusted_crawlers=self.config.trusted_crawlers,
                 )
             except (DonationRecipeError, BountyEventError, ValueError, KeyError):
                 continue
@@ -940,6 +954,13 @@ class DonationPublisher:
             self.state.remove_pending_unmatched(chain_id, self._contract, ev_log.bounty_id_bytes32)
             return "verify_failed"
 
+        ok_ds, _ = release_eligible(
+            m_body, m_ev.pubkey, trusted_crawlers=self.config.trusted_crawlers
+        )
+        if not ok_ds:
+            self.state.remove_pending_unmatched(chain_id, self._contract, ev_log.bounty_id_bytes32)
+            return "ineligible_dataset"
+
         offer_ts = now
         offer_ev = build_donation_offer_event(self.publisher_key, quote, created_at=offer_ts)
         verify_bounty_offer(offer_ev, expected_pubkey=self.publisher_key.pubkey_hex)
@@ -1118,6 +1139,14 @@ class DonationPublisher:
             if int(urow["chain_id"]) != chain_id:
                 continue
             offer_ev = Event.from_dict(json.loads(str(urow["offer_json"])))
+            try:
+                u_offer = verify_bounty_offer(
+                    offer_ev, expected_pubkey=self.publisher_key.pubkey_hex
+                )
+            except BountyEventError:
+                continue
+            if not self._offer_dataset_eligible(u_offer):
+                continue
             if await self._publish_offer_event(
                 chain_id=chain_id,
                 contract=str(urow["contract"]),
@@ -1140,6 +1169,16 @@ class DonationPublisher:
             "counts": counts,
             "live_published": self.state.count_live_published(now=cur_now),
         }
+
+    def _offer_dataset_eligible(self, offer: dict[str, Any]) -> bool:
+        snap = self.store.get_bounty_manifest(str(offer.get("manifest_digest") or ""))
+        if snap is not None:
+            m_ev, m_body = snap
+            ok, _ = release_eligible(
+                m_body, m_ev.pubkey, trusted_crawlers=self.config.trusted_crawlers
+            )
+            return ok
+        return not is_dataset_repo(offer.get("repo"))
 
     async def reconcile_live_slots(
         self,
@@ -1177,7 +1216,12 @@ class DonationPublisher:
                 if snap is None:
                     _LOG.warning("missing manifest snapshot for live bounty %s", bid)
                     continue
-                _m_ev, m_body = snap
+                m_ev, m_body = snap
+                ok_ds, _ = release_eligible(
+                    m_body, m_ev.pubkey, trusted_crawlers=self.config.trusted_crawlers
+                )
+                if not ok_ds:
+                    continue
                 resolved = resolve_torrent_meta_safe(
                     m_body,
                     store=self.store,

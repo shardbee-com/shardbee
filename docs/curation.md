@@ -159,7 +159,8 @@ shardbee curate reject 9f8e7d6c --reason "Spam or duplicate"
 
 - `--license` accepts any non-empty display string or SPDX identifier (omitting it preserves the candidate's full stored license, or `unspecified` if absent). Legacy `--force` remains accepted as a hidden no-op so existing scripts continue to work.
 - Local single-host alternative (when `shardbee-crawler run` is stopped): `shardbee-crawler review` and `shardbee-crawler approve <review_id>` (optional `--license`).
-- **Deploy order for `.basalt`, `.npz`, and `.nfo` / checksum sidecar releases:** Upgrade ShardBee clients, `shardbee-catalog`, `shardbee-crawler`, and `shardbee seedbox` **before** importing or publishing releases containing `.basalt`, `.npz`, `.nfo`, `.sfv`, `.md5`/`.sha1`/`.sha256`/`.sha512`, or extensionless `*SUMS` files — older versions reject those releases during verification. Seeders run a fixed image tag, so a catalog deploy doesn't necessarily update them; check the version each one is running. The standalone seedbox follows the main ShardBee key by default — to seed crawler imports, add the crawler key with `--publisher` and confirm disk space. Merge and deploy everything else planned for that day before starting a large import: any deploy to `main` restarts the crawler, and a running import starts again from byte 0. `shardbee_relay` requires no change.
+- **Deploy order for `.st` (SafeTensors alias), `.basalt`, `.npz`, and `.nfo` / checksum sidecar releases:** Upgrade ShardBee clients, `shardbee-catalog`, `shardbee seedbox`, and `shardbee-crawler` **before** importing or publishing releases containing `.st`, `.basalt`, `.npz`, `.nfo`, `.sfv`, `.md5`/`.sha1`/`.sha256`/`.sha512`, or extensionless `*SUMS` files — older versions reject those releases during verification. Seeders run a fixed image tag, so a catalog deploy doesn't necessarily update them; check the version each one is running. The standalone seedbox follows the main ShardBee key by default — to seed crawler imports, add the crawler key with `--publisher` and confirm disk space. `shardbee_relay` requires no change.
+- **SafeTensors `.st` rollout and rollback:** No new keys or key handling are needed. Check for outstanding crawler jobs and any crawler image tag overrides, and wait until the crawler is idle before replacing it. Upgrade standalone seedboxes and ShardBee clients first, one at a time using the reviewed revision, then roll out the updated `shardbee-catalog` and `shardbee-crawler` (which a single deploy may update together). Only replacing or restarting the crawler interrupts an in-flight stream and restarts it from byte 0 (a routine site deploy with an unchanged crawler does not), and once updated, existing trending policy can automatically pick up `.st` weights. Verify both the running crawler image and catalog readiness (including live `.st` support) before starting an import. On rollback, preserve upgraded readers, use a previous compatible crawler image only if appropriate, and never reuse or assume mutable old tags.
 - **Mixed versions:** upgrade the crawler before curators. An older crawler still enforces the old license allow-list: it records an approve as `failed` when `--license` is omitted or names a custom license (e.g. `MiSTRAL 5 MEOW`). Upgrade the crawler before approving custom-licensed items.
 
 ### On-Demand Zero-Disk HF Streaming Import (`shardbee:curator:hf-imports`)
@@ -172,4 +173,90 @@ shardbee curate import-hf google/gemma-4-12B --init
 shardbee curate import-hf Qwen/Qwen4-35B-A3B@main --pin --max-size 150 --wait --wait-timeout 10800
 ```
 
-If `--pin` is used and the `hf-imports` publish succeeds while the separate `trust` pin publish fails, `shardbee curate import-hf` reports explicit partial success (exit code `2`) and prints the exact `shardbee curate pin add <org/repo>` retry command. Note that a deploy restarts the crawler, and any running HF import starts again from byte 0.
+If `--pin` is used and the `hf-imports` publish succeeds while the separate `trust` pin publish fails, `shardbee curate import-hf` reports explicit partial success (exit code `2`) and prints the exact `shardbee curate pin add <org/repo>` retry command. Note that only replacing or restarting the crawler interrupts a running HF import (restarting it from byte 0); a routine site deploy with an unchanged crawler does not.
+
+---
+
+## Dataset Curation, Imports, and Policy
+
+Datasets use dedicated manifest and refs schemas (`shardbee.dataset.manifest.v1` and `shardbee.dataset.refs.v1`) under the reserved `datasets/` repo namespace (`datasets/<org>/<name>` for bridged HF datasets; `datasets/<slug>` or `datasets/<org>/<name>` for native datasets).
+
+### Dataset Approvals (`shardbee:curator:review`)
+
+Third-party datasets are hidden from the public catalog by default until a configured curator approves the exact revision. Datasets signed by one of ShardBee's official keys or a configured `--trusted-crawler` are visible automatically only when their license is on the open dataset list; a curator `reject` hides any revision. A curator `reject` only hides a dataset from the site; seeding and funding eligibility follow the license and signer rule.
+
+```bash
+# Inspect and approve an exact dataset revision on relays
+shardbee curate approve-dataset <npub>/datasets/<org>/<name> --revision <40-hex> --reason "Verified dataset"
+
+# Hide/reject an exact dataset revision on relays
+shardbee curate reject-dataset <npub>/datasets/<org>/<name> --revision <40-hex> --reason "Withdrawn"
+```
+
+- Both commands fetch and verify the manifest from relays, print publisher, repo, license (open or contested), size, file count, and manifest digest, and write an entry in the existing `shardbee:curator:review` document (`crawler` = publisher pubkey hex, `btih` = primary BTIH, `candidate_sha256` = manifest digest, `repo` = `datasets/...`, `action` = `approve` or `reject`).
+- Dataset decisions (`repo` starting with `datasets/`) are kept and never pruned automatically when the review list fills up. The crawler ignores review entries whose `repo` starts with `datasets/`.
+- Visible datasets appear separately from models on `/datasets`, `/datasets/{npub}/{name}` (dropping the `datasets/` prefix in site URLs), `/api/v1/datasets`, `/sitemap.xml` (up to 500 datasets), and `/llms.txt`. Feeds and model stats stay models-only.
+- Dataset cards, detail pages, and share images label publishers by signer key (`ShardBee (official)`, `Trusted crawler`, or `Independent publisher`, never showing verified-creator or featured badges on independent datasets). Only visible, open-licensed datasets signed by an official key or configured `--trusted-crawler` with verified torrent bytes are served as `.torrent` files (`Cache-Control: public, max-age=30`) or listed on public bounty pages; rejecting a dataset hides it from dataset and bounty pages on the next sync while CLI claim, withdraw, and reclaim continue to work.
+
+### Dataset HF Import Requests & Rollback Cleanup
+
+```bash
+# Request a zero-disk HF dataset import (default dataset cap: 500 GB; crawler daily budget: 600 GB)
+shardbee curate import-hf datasets/<org>/<name>
+
+# Lower the per-request size cap (can only lower the 500 GB cap)
+shardbee curate import-hf datasets/<org>/<name>@<rev> --max-size 350
+
+# Rollback helper: remove all datasets/ import requests while keeping model requests byte-identical
+shardbee curate clear-dataset-imports --dry-run
+shardbee curate clear-dataset-imports
+```
+
+- `shardbee curate import-hf datasets/<org>/<name> --pin` is refused; pin an eligible dataset with `shardbee curate pin add` only after it is published.
+- The crawler accepts `--hf-max-dataset-size` (default `500GB`, cannot exceed `500GB`) and refuses contested-license datasets before making any file request.
+
+### Trusted Crawler Configuration (`--trusted-crawler`)
+
+Every dataset eligibility boundary (catalog automatic visibility, `shardbee seedbox`, `shardbee daemon`, `shardbee-donations`, `shardbee bounty`, `shardbee curate pin`, `shardbee import hf`, and `shardbee publish`) uses one shared key-ownership check: the fixed official keys plus repeatable `--trusted-crawler <npub|hex>`. Verified creators, featured publishers, curator-doc `trusted_crawlers`, and seedbox pins never grant dataset eligibility. Pass the same `--trusted-crawler` set to every worker if you operate an additional crawler key; a worker started without it safely refuses that crawler's datasets.
+
+### Open Dataset License List
+
+Every declared license on a dataset (from `cardData.license`, `license:*` tags, and `cardData.license_name`, before display normalization) must match this table (exact case-insensitive match) for the dataset to count as open. Any other license — including `other`, `unspecified`, non-commercial/no-derivatives variants, copyleft licenses, or compound `OR` expressions — is treated as contested (only independent publishers may publish contested datasets).
+
+| Open license | Accepted spellings (lower case) |
+|---|---|
+| `CC0-1.0` | `cc0-1.0`, `cc0` |
+| `PDDL-1.0` | `pddl-1.0`, `pddl` |
+| `Unlicense` | `unlicense` |
+| `CC-BY-3.0` | `cc-by-3.0` |
+| `CC-BY-4.0` | `cc-by-4.0` |
+| `CC-BY-SA-3.0` | `cc-by-sa-3.0` |
+| `CC-BY-SA-4.0` | `cc-by-sa-4.0` |
+| `ODC-By-1.0` | `odc-by-1.0`, `odc-by` |
+| `ODbL-1.0` | `odbl-1.0`, `odbl` |
+| `CDLA-Permissive-1.0` | `cdla-permissive-1.0` |
+| `CDLA-Permissive-2.0` | `cdla-permissive-2.0` |
+| `CDLA-Sharing-1.0` | `cdla-sharing-1.0` |
+| `Apache-2.0` | `apache-2.0` |
+| `MIT` | `mit` |
+| `BSD-2-Clause` | `bsd-2-clause` |
+| `BSD-3-Clause` | `bsd-3-clause` |
+| `ISC` | `isc` |
+| `MPL-2.0` | `mpl-2.0` |
+
+### Dataset File Policy
+
+Checked in order (first match wins); total repo size (including dotfiles) is capped at 500 GB, at least one non-empty `data` file is required, and selected files must cover at least 90% of non-dotfile bytes (`selected * 10 >= total * 9`):
+
+| Files | Role | Check |
+|---|---|---|
+| Any path segment starting with `.` | left out | Not counted as skipped; still counted toward the 500 GB size cap |
+| License files (`LICENSE`, `NOTICE`, `COPYING`, and standard spelling variants; bare, `.txt`, `.md`) | `license` | UTF-8 text, up to 32 MiB |
+| `README`, `.md`, `.markdown`, checksum files (`SHA256SUMS`, `.sha256`, `.md5`, `.sha1`, `.sha512`) | `doc` | UTF-8 text, up to 32 MiB |
+| `.yaml`, `.yml` | `config` | UTF-8 text, up to 32 MiB |
+| `dataset_info.json`, `dataset_infos.json`, `dataset_dict.json`, `state.json`, `manifest.json`, `schema.json`, `metadata.json`, `croissant.json` | `config` | UTF-8 text, up to 32 MiB |
+| `.sql` | `doc` | UTF-8 text, up to 1 MiB |
+| `.parquet` | `data` | `PAR1` magic at start and end, at least 12 bytes |
+| `.arrow`, `.ipc`, `.feather` | `data` | `ARROW1` at start and end (>= 18 bytes), or IPC stream `FF FF FF FF` (>= 8 bytes) |
+| `.jsonl`, `.ndjson`, `.json`, `.csv`, `.tsv`, `.txt` | `data` | Streamed UTF-8 text check (no NUL byte, no ZIP magic, no `#!` prefix) |
+| Everything else (archives, pickles, model weights, scripts, notebooks, media, executables) | skipped | Counted in `dataset.skipped` (never staged or downloaded) |

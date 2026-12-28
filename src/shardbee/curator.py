@@ -7,6 +7,7 @@ primary-relay read-modify-write logic.
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import json
 import os
@@ -36,6 +37,7 @@ from shardbee.constants import (
     PRIMARY_NOSTR_RELAY,
     get_paths,
 )
+from shardbee.dataset_policy import is_dataset_repo
 from shardbee.manifest import (
     ManifestError,
     _parse_canonical_json,
@@ -175,6 +177,26 @@ def parse_pubkey_hex(raw: str) -> str:
     raise CuratorError(f"invalid pubkey or npub: {raw!r}")
 
 
+def add_trusted_crawler_arg(parser: Any) -> None:
+    """Attach repeatable --trusted-crawler <npub|hex> flag (empty by default)."""
+    parser.add_argument(
+        "--trusted-crawler",
+        action="append",
+        default=argparse.SUPPRESS,
+        metavar="NPUB_OR_HEX",
+        help="Trusted crawler npub or 64-hex pubkey for dataset eligibility (repeatable)",
+    )
+
+
+def parse_trusted_crawlers(values: Iterable[str] | None) -> frozenset[str]:
+    """Parse repeatable --trusted-crawler values into canonical lowercase 64-hex pubkeys."""
+    if not values:
+        return frozenset()
+    return frozenset(
+        parse_pubkey_hex(raw) for raw in values if isinstance(raw, str) and raw.strip()
+    )
+
+
 def format_npub_short(pubkey_hex: str) -> str:
     """Render lowercase 64-hex pubkey as npub1... (falling back to hex on invalid input)."""
     try:
@@ -207,8 +229,15 @@ def validate_curator_repo(repo: Any, *, require_org_model: bool = False) -> str:
     except safety.SafetyError as exc:
         raise CuratorError(f"unsafe repo path {repo!r}: {exc}") from exc
     if require_org_model:
-        if len(parts) != 2 or not all(_HF_SEG_RE.match(seg) for seg in parts):
-            raise CuratorError(f"HF repo must be <org>/<model>: {repo!r}")
+        if len(parts) == 2 and parts[0] != "datasets" and all(_HF_SEG_RE.match(s) for s in parts):
+            return cleaned
+        if (
+            len(parts) == 3
+            and parts[0] == "datasets"
+            and all(_HF_SEG_RE.match(s) for s in parts[1:])
+        ):
+            return cleaned
+        raise CuratorError(f"HF repo must be <org>/<model> or datasets/<org>/<name>: {repo!r}")
     return cleaned
 
 
@@ -868,7 +897,11 @@ def trim_review_decisions(
     if len(items) <= max_entries:
         return items
     ack_indexed: list[tuple[int, int]] = []
+    has_dataset_decision = False
     for idx, d in enumerate(items):
+        if is_dataset_repo(d.get("repo")):
+            has_dataset_decision = True
+            continue
         key = (
             str(d.get("crawler", "")).lower(),
             str(d.get("btih", "")).lower(),
@@ -880,6 +913,10 @@ def trim_review_decisions(
     ack_indexed.sort(key=lambda pair: (pair[0], pair[1]))
     to_drop = len(items) - max_entries
     if len(ack_indexed) < to_drop:
+        if has_dataset_decision:
+            raise CuratorError(
+                "The review list is full. Dataset decisions are kept and never removed automatically."
+            )
         raise CuratorError(
             f"review decisions has {len(items) - len(ack_indexed)} unacknowledged pending entries "
             f"(limit {max_entries}); refusing to drop pending decisions"
@@ -912,14 +949,21 @@ def build_curator_review_event(
             ev = _sign_curator_doc(keypair, CURATOR_REVIEW_D, body, created_at=created_at)
             return ev, body
         except CuratorError:
-            # Try pruning one oldest acknowledged decision to stay under 64 KiB cap.
+            # Try pruning one oldest acknowledged non-dataset decision to stay under 64 KiB cap.
             ack_candidates = [
                 (int(d["decided_at"]), idx)
                 for idx, d in enumerate(trimmed)
-                if (d["crawler"], d["btih"], d["candidate_sha256"]) in ack_set
-                or (is_prunable is not None and is_prunable(d))
+                if not is_dataset_repo(d.get("repo"))
+                and (
+                    (d["crawler"], d["btih"], d["candidate_sha256"]) in ack_set
+                    or (is_prunable is not None and is_prunable(d))
+                )
             ]
             if not ack_candidates:
+                if any(is_dataset_repo(d.get("repo")) for d in trimmed):
+                    raise CuratorError(
+                        "The review list is full. Dataset decisions are kept and never removed automatically."
+                    ) from None
                 raise
             ack_candidates.sort()
             drop_idx = ack_candidates[0][1]

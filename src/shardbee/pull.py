@@ -7,7 +7,7 @@ import os
 import re
 import secrets
 import tempfile
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -18,7 +18,13 @@ from shardbee.daemon import Daemon
 from shardbee.engine import LibtorrentEngine, SessionConfig, add_manifest_torrent
 from shardbee.fetch import fetch_torrent_metadata
 from shardbee.index import Index
-from shardbee.manifest import is_ext_btv1_manifest, primary_torrent_entry
+from shardbee.manifest import (
+    classify_manifest_path,
+    dataset_loading_call,
+    is_ext_btv1_manifest,
+    manifest_asset_type,
+    primary_torrent_entry,
+)
 from shardbee.names import NameResolver
 from shardbee.net import is_official_hf_origin
 from shardbee.nostr.relay import RelayPool
@@ -42,8 +48,37 @@ def default_hf_cache_dir() -> Path:
     return Path(os.path.expandvars(os.path.expanduser(os.getenv("HF_HUB_CACHE", legacy))))
 
 
-def hf_repo_cache_dir(hf_cache_dir: Path, repo_id: str) -> Path:
+def hf_repo_cache_dir(hf_cache_dir: Path, repo_id: str, *, asset_type: str = "model") -> Path:
+    if asset_type == "dataset":
+        parts = [s for s in repo_id.strip("/").split("/") if s]
+        if parts and parts[0] == "datasets":
+            parts = parts[1:]
+        elif len(parts) >= 2 and parts[1] == "datasets":
+            parts = [parts[0], *parts[2:]]
+        return hf_cache_dir / f"datasets--{'--'.join(parts)}"
     return hf_cache_dir / f"models--{repo_id.replace('/', '--')}"
+
+
+def dataset_loading_hint(body: Mapping[str, Any], snapshot_dir: Path | str) -> str | None:
+    """Return the Hugging Face datasets loading hint when one extension holds >= 90% of data bytes."""
+    if manifest_asset_type(body) != "dataset":
+        return None
+    return dataset_loading_call(body.get("files") or (), snapshot_dir)
+
+
+def dataset_skipped_line(skipped_files: int, skipped_bytes: int) -> str | None:
+    """Format the declared skipped-files line for dataset pulls when count > 0."""
+    if skipped_files <= 0:
+        return None
+    val = float(max(0, int(skipped_bytes)))
+    size_s = f"{int(val)} B"
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if val < 1000.0 or unit == "TB":
+            size_s = f"{int(val)} B" if unit == "B" else f"{val:.1f} {unit}"
+            break
+        val /= 1000.0
+    noun = "1 file" if skipped_files == 1 else f"{skipped_files} files"
+    return f"{noun} not included ({size_s}), as declared by the publisher."
 
 
 @dataclass(frozen=True)
@@ -53,6 +88,10 @@ class PullResult:
     btmh: str
     snapshot_dir: Path
     files_written: tuple[str, ...]
+    asset_type: str = "model"
+    skipped_files: int = 0
+    skipped_bytes: int = 0
+    loading_hint: str | None = None
 
 
 def _write_blob_atomic(
@@ -162,6 +201,7 @@ async def pull_to_hf_cache(
                     "cache (no BEP 52 Merkle verification); use its magnet link instead"
                 )
             commit, entry = body["revision"], primary_torrent_entry(body)
+            asset_type = manifest_asset_type(body)
             btmh = entry["btmh"]
             fmap = entry.get("file_map") if isinstance(entry.get("file_map"), dict) else {}
 
@@ -220,7 +260,11 @@ async def pull_to_hf_cache(
                     stage_dir = Path(stage_str)
                     with WebSeedShim(
                         hf_base=hf_upstream,
-                        hf_token=raw_tok if is_official_hf_origin(hf_upstream) else None,
+                        hf_token=(
+                            raw_tok
+                            if (asset_type != "dataset" and is_official_hf_origin(hf_upstream))
+                            else None
+                        ),
                         allow_loopback=allow_loopback,
                         secret=secrets.token_hex(16),
                         restrict_registered=True,
@@ -275,12 +319,24 @@ async def pull_to_hf_cache(
             eff_store.mark_manifest_files_verified(
                 resolved.pubkey, resolved.repo, commit, body, btmh
             )
+            snap_dir = (
+                hf_repo_cache_dir(cache_root, model_name, asset_type=asset_type)
+                / "snapshots"
+                / commit
+            )
+            ds_sk = (body.get("dataset") or {}).get("skipped") if asset_type == "dataset" else None
+            sk_files = int(ds_sk.get("files", 0)) if isinstance(ds_sk, Mapping) else 0
+            sk_bytes = int(ds_sk.get("bytes", 0)) if isinstance(ds_sk, Mapping) else 0
             return PullResult(
                 model_name,
                 commit,
                 btmh,
-                hf_repo_cache_dir(cache_root, model_name) / "snapshots" / commit,
+                snap_dir,
                 tuple(written),
+                asset_type=asset_type,
+                skipped_files=sk_files,
+                skipped_bytes=sk_bytes,
+                loading_hint=dataset_loading_hint(body, snap_dir),
             )
         finally:
             if pool is not None:
@@ -314,7 +370,8 @@ def _write_hf_cache(
     allow_ro_links: bool = False,
     adopted_dir: Path | None = None,
 ) -> list[str]:
-    repo_dir = hf_repo_cache_dir(cache_root, repo_id)
+    asset_type = manifest_asset_type(body)
+    repo_dir = hf_repo_cache_dir(cache_root, repo_id, asset_type=asset_type)
     blobs_dir, snap_dir, refs_dir = (
         repo_dir / "blobs",
         repo_dir / "snapshots" / commit,
@@ -325,18 +382,18 @@ def _write_hf_cache(
     written: list[str] = []
     for mf in body["files"]:
         rel, tor_rel = mf["path"], file_map.get(mf["path"], mf["path"])
-        safety.classify_file_role(rel)
+        classify_manifest_path(body, rel)
         if allow_ro_links and adopted_dir is not None:
             from shardbee.adopt import SnapshotIntegrityError
 
             try:
                 src_file = _resolve_ro_view_file(adopted_dir, src_model_dir, tor_rel)
-                safety.validate_open_file(rel, src_file)
+                safety.validate_open_file(rel, src_file, asset_type=asset_type)
             except (FileNotFoundError, safety.SafetyError) as exc:
                 raise SnapshotIntegrityError(str(exc), failed_path=rel) from exc
         else:
             src_file = safety.validate_local_file(src_model_dir, tor_rel)
-            safety.validate_open_file(rel, src_file)
+            safety.validate_open_file(rel, src_file, asset_type=asset_type)
         blob_path = _write_blob_atomic(
             blobs_dir,
             mf["sha256"],

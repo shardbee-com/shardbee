@@ -236,6 +236,26 @@ def test_untagged_folder_tags_mixed_formats_and_incomplete_shards() -> None:
         ]
     ) == (None, 0)
 
+    # D3: .st shares the SafeTensors bucket (including mixed suffixes & complementary shards).
+    assert smallest_variant(
+        [_wf("layer-01.st", 2_000_000_000), _wf("LAYER-02.ST", 3_000_000_000)]
+    ) == (5_000_000_000, 1)
+    assert smallest_variant(
+        [_wf("encoder.safetensors", 4_000_000_000), _wf("decoder.st", 6_000_000_000)]
+    ) == (10_000_000_000, 1)
+    assert smallest_variant(
+        [
+            _wf("consolidated.st", 4_000_000_000),
+            _wf("model-00001-of-00002.safetensors", 3_000_000_000),
+            _wf("model-00002-of-00002.safetensors", 3_000_000_000),
+        ]
+    ) == (4_000_000_000, 2)
+    assert smallest_variant(
+        [_wf("model.safetensors", 2_000_000_000), _wf("model.st", 2_000_000_000)]
+    ) == (4_000_000_000, 1)
+    assert smallest_variant([_wf("adapter_model.st", 50_000_000)]) == (None, 0)
+    assert smallest_variant([_wf("model-00001-of-00002.st", 1_000_000_000)]) == (None, 0)
+
 
 def test_empty_and_malformed_inputs() -> None:
     assert smallest_variant(None) == (None, 0)

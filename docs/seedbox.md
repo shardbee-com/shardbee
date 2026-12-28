@@ -10,13 +10,13 @@ Without `--earn`, `shardbee seedbox` turns any dedicated Linux server or multi-T
    - Dynamic curation (`--curator <npub>`, repeatable): automatically syncs signed Kind `33012` (`shardbee:curator:trust`) documents for dynamic `seedbox_publishers`, `seedbox_pins`, and `ignored_publishers` without SSH or restarts. Removing or ignoring the last trusted publisher fails closed (unloading active handles as `paused_revoked` without deleting files).
    - Zero-peer Hugging Face bootstrap: starts a local loopback `WebSeedShim` (`restrict_registered=True`, opt-out via `--no-hf-webseed`) and verifies exact `.torrent` URLs (`<= 2 MiB`) before BEP 9 so newly indexed HF hybrid releases can bootstrap with 0 initial peers and immediately begin serving pure P2P.
 2. **Clean SSD / HDD Separation:**
-   - `--state-dir` (OS SSD): stores `seedbox.sqlite3` (WAL + `PRAGMA temp_store=MEMORY`), `resume/*.fastresume`, `metadata/*.torrent`, and `seedbox.lock`.
+   - `--state-dir` (OS SSD): stores `seedbox.sqlite3` (WAL + `PRAGMA temp_store=MEMORY`), `resume/*.fastresume`, `metadata/*.torrent`, `seedbox.lock`, `status.json` (current progress, rewritten every 5 seconds), and (with `--earn`) `earn/index.sqlite3`. Any `resume/*.fastresume.bad` file is an unreadable resume kept for diagnosis and safe to delete.
    - `--data-dir` (HDD): stores only per-swarm payload folders (`btmh-<64-hex>/` for hybrid releases, `btih-<40-hex>/` for external BT v1 releases).
    - **Mount Safety Guard:** If `--data-dir` does not exist or is not writable, `shardbee seedbox` refuses to start or download so multi-TB weights can never spill onto your OS root SSD.
 3. **Metadata-First Safe-File & Quota Gating:**
    - Fetches and validates `.torrent` metadata in `--state-dir` **before** allocating any payload bytes on `--data-dir`.
    - Rejects unsafe weights (`.pth`, `.bin`, `.pkl`, executables, symlinks, private torrents) and v1 piece-boundary overlaps. Plain-text doc/checksum sidecars (`.nfo`, `.sfv`, `.md5`, `.sha1`, `.sha256`, `.sha512`, extensionless `SHA256SUMS`/`MD5SUMS`/`SHA1SUMS`/`SHA512SUMS`) are admitted as `doc` files.
-   - **Upgrade order:** deploy the updated `shardbee seedbox` and ShardBee clients (alongside `shardbee-catalog` and `shardbee-crawler`) **before** importing or publishing releases containing `.basalt`, `.npz`, `.nfo`, or checksum sidecar files; older versions reject releases that list `.basalt`, `.npz`, or `.nfo`. Seeders run a fixed image tag, so a catalog deploy doesn't necessarily update them — check the version each one is running. The standalone seedbox follows the main ShardBee key by default; to seed crawler imports, add the crawler key with `--publisher` and make sure there is enough disk space.
+   - **Upgrade order:** upgrade standalone `shardbee seedbox` hosts and ShardBee clients first, one at a time using the reviewed revision (no new keys or key handling), then roll out the updated `shardbee-catalog` and `shardbee-crawler` (which a single deploy may update together) and verify both **before** importing or publishing releases containing `.st` (SafeTensors alias), `.basalt`, `.npz`, `.nfo`, or checksum sidecar files; older versions reject releases that list those extensions. Seeders run a fixed image tag, so a catalog deploy doesn't necessarily update them — check the version each one is running. The standalone seedbox follows the main ShardBee key by default; to seed crawler imports, add the crawler key with `--publisher` and make sure there is enough disk space. Preserve upgraded readers after a rollback.
    - Reserves full logical `total_wanted` across all active downloads and seeds against `--max-disk` and `--min-free`.
 4. **Deterministic Priority & 24-Hour Hysteresis Eviction:**
    - Priority order: `pinned (--pin) > official/featured > fewest seeders > smallest > swarm_key`.
@@ -48,7 +48,13 @@ shardbee seedbox \
   --publisher npub1wxlx6y8am4wsq6yqusgdv4sjy30rl3lgl6nut56a79st9e8hlxrqa652wl
 ```
 
-Press `Ctrl+C` (or send `SIGINT`/`SIGTERM`) for clean shutdown: the seedbox flushes `.fastresume` files for every active swarm to `--state-dir/resume/` so restarts resume seeding immediately without re-downloading.
+Press `Ctrl+C` (or send `SIGINT`/`SIGTERM`) for clean shutdown: the seedbox attempts to save `.fastresume` files for active non-checking swarms to `--state-dir/resume/` so unchanged swarms can resume seeding without re-downloading, subject to per-swarm save timeouts and the shutdown deadline.
+
+Compact resumes omit block-level hash trees. In a measured 256 MiB test, the resume was about 1 KB. Actual sizes vary. A successful compact save allows unchanged torrents to resume without a full recheck.
+
+The seedbox saves resumes for non-checking swarms after each successful poll cycle and during clean shutdown (within the save timeout and shutdown deadline). The default poll interval is five minutes.
+
+Resume replacement is atomic. After an unexpected shutdown, a missing or unreadable resume may require another recheck.
 
 ## Deploying with systemd
 
@@ -61,7 +67,60 @@ sudo systemctl enable --now shardbee-seedbox.service
 sudo journalctl -u shardbee-seedbox.service -f
 ```
 
-The unit sets `RequiresMountsFor=/mnt/hdd/shardbee`, `KillSignal=SIGINT`, and `TimeoutStopSec=60` to guarantee HDD mount protection and clean fastresume saves on reboot.
+The unit sets `RequiresMountsFor=/mnt/hdd/shardbee`, `KillSignal=SIGINT`, and `TimeoutStopSec=60` to enforce HDD mount protection and give clean shutdown up to 60 seconds to save fastresume files on reboot.
+
+## Checking progress
+
+```bash
+sudo shardbee seedbox status
+sudo shardbee seedbox status glm
+sudo shardbee seedbox status --json
+```
+
+The command only reads `status.json` in the state directory, so it is safe to run at any time. It never opens a BitTorrent session, takes the service lock or affects transfers.
+
+By default it checks `/var/lib/shardbee-seedbox`, the location used by the standard systemd unit. `--state-dir`, `--home` or `SHARDBEE_HOME` can select another one.
+
+- `—` means there is no reliable value yet.
+- `checking NN%` is recheck progress. The `%` column is how much of the model is complete.
+- `finished` means every selected file is complete and shared, but some files in the torrent were skipped. `seeding` means the whole torrent is complete.
+- `paused` can appear after a restart until the curator list has been refreshed.
+- `broken` means the seedbox could not restore or validate the model. Check the service log.
+- `OFFLINE` or `STALE` means the numbers are the last known ones. Right after a restart, wait until the models have loaded.
+
+The exit code is `0` when the seedbox is running, `1` when it is offline, stale or can't be read, and `2` for a usage error.
+
+In a container:
+
+```bash
+docker exec shardbee-seedbox shardbee seedbox status
+```
+
+### Upgrading a box to get status
+
+No step needs to print, copy or move `identity.nsec` or any other key file.
+
+1. Upgrade one box at a time, and don't restart a box while models are still checking. If it runs with `--earn`, follow "Upgrading an earning seedbox" for the restart.
+2. Update the source checkout. From that directory, install it into the environment the service uses, with the account that owns that environment. For example:
+
+   ```bash
+   /opt/shardbee-venv/bin/pip install .
+   ```
+
+3. Make sure `sudo` can find the command. This adds a link only if no command is found and the installed one exists:
+
+   ```bash
+   sudo sh -c 'command -v shardbee' || { sudo test -x /opt/shardbee-venv/bin/shardbee && sudo ln -s /opt/shardbee-venv/bin/shardbee /usr/local/bin/shardbee; }
+   ```
+
+   If a command was already there, check that it is the installation you just upgraded. If `ln` says the file already exists, look at what is there. Don't overwrite it.
+4. Restart:
+
+   ```bash
+   sudo systemctl restart shardbee-seedbox.service
+   ```
+
+5. Once the models have loaded, run `sudo shardbee seedbox status`.
 
 ## Earning seeding bounties (beta)
 
@@ -85,9 +144,27 @@ Then add these flags:
 
 Enrollment does not guarantee a slot or a payout. Each verifier checks once per 12-hour epoch, and payment needs two of three verifiers to agree.
 
-To claim, run this on any machine and submit the prepared transaction from any wallet before the claim deadline, 14 days after the bounty ends. It does not need the seedbox's key:
+To claim, open `/claim` on the catalog with any browser wallet and enter your payout address, or run this command on any machine and submit the prepared transaction from any wallet before the claim deadline, 14 days after the bounty ends. Neither method needs the seedbox's key:
 
     shardbee bounty claim <bounty_id> --address 0x...
+
+Previously verified releases with matching file signatures can become ready to answer challenges within seconds of startup. Actual answers depend on challenge arrival and relay availability. Changed files require verification again, for example after a re-download, a chown or a disk move.
+
+The log line "earn: recovery scan done" shows how many bounties are ready to answer.
+
+### Upgrading an earning seedbox
+
+Upgrade one box at a time. No step needs to print, copy or move a key file.
+
+1. Before upgrading, set `STATE_DIR` to the seedbox state directory and list the largest resume files. Any file over 536,870,911 bytes will be removed and rechecked once:
+
+       ls -lS -- "$STATE_DIR/resume" | head
+
+2. Note how many live bounties the box is enrolled in, then update and restart. Expect one `over libtorrent's limit; removed, rechecking once` line per oversized swarm, one final recheck of those swarms, and one last full hash of each enrolled release to fill the cache.
+3. Wait for `earn: recovery scan done`. Continue only when `registered` covers every expected bounty, `failed=0`, and `cache_write_errors=0` (investigate if `waiting` is non-zero; a revoked release can stay there).
+4. Do not restart while affected swarms are still checking. Resume files are not written while a swarm is checking, so the `ls` check reflects the last completed state; once checking finishes and a poll saves new compact resumes, re-run the `ls` command above to confirm. Stop and investigate if a large swarm logs `could not save fastresume`.
+5. Restart a second time without touching the model files and confirm that `cached` covers the bounties recovered in step 3, no swarm runs a full recheck, and the next valid challenge gets a timely answer.
+6. Move on to the next box. Allow for the slow first restart when timing the upgrade; challenges arriving during it can be missed.
 
 ## Deploying in a Container
 

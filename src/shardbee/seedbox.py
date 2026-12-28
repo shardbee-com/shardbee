@@ -29,7 +29,7 @@ import shutil
 import sqlite3
 import threading
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Self
@@ -47,6 +47,7 @@ from shardbee.constants import (
     DEFAULT_SCRAPE_BATCH_SIZE,
     DEFAULT_SEEDBOX_EVICT_HYSTERESIS_S,
     DEFAULT_SEEDBOX_POLL_INTERVAL_S,
+    DEFAULT_SEEDBOX_STATUS_INTERVAL_S,
     FORBIDDEN_BT_IPS_ENV,
     FORBIDDEN_PRIMARY_BT_IPS,
     KIND_MANIFEST,
@@ -62,11 +63,18 @@ from shardbee.curator import (
     merge_trust_policies,
     upsert_curator_event as _upsert_curator_event,
 )
-from shardbee.engine import LibtorrentEngine, SessionConfig, manifest_file_priorities
+from shardbee.dataset_policy import is_dataset_body, release_eligible
+from shardbee.engine import (
+    MAX_RESUME_BYTES,
+    LibtorrentEngine,
+    SessionConfig,
+    manifest_file_priorities,
+)
 from shardbee.manifest import (
     ManifestError,
     is_ext_btv1_manifest,
     is_external,
+    manifest_asset_type,
     primary_torrent_entry,
     verify_manifest_event,
 )
@@ -87,6 +95,9 @@ _MAX_SEEDBOX_TRACKERS = 16
 _ALLOWED_TRACKER_SCHEMES = frozenset({"http", "https", "udp"})
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}\Z")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}\Z")
+_CHECKING_RESUME_STATES = frozenset(
+    {"checking_files", "queued_for_checking", "checking_resume_data"}
+)
 
 _SIZE_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([A-Za-z]*)\s*\Z")
 _SIZE_UNITS: dict[str, int] = {
@@ -429,6 +440,7 @@ class SeedboxConfig:
     )
     curators: tuple[str, ...] = ()
     pins: frozenset[str] = frozenset()
+    trusted_crawlers: frozenset[str] = frozenset()
     enable_hf_webseed: bool = True
     hf_upstream: str = DEFAULT_HF_ENDPOINT
     curator_startup_timeout_s: float = 5.0
@@ -451,6 +463,7 @@ class SeedboxConfig:
     max_meta_poll_s: float = 60.0
     max_concurrent_admissions: int = 4
     peer_fingerprint: str = ""
+    status_interval_s: float = DEFAULT_SEEDBOX_STATUS_INTERVAL_S
 
 
 class SeedboxStore:
@@ -551,6 +564,14 @@ class SeedboxStore:
                     "SELECT * FROM swarms WHERE state=? ORDER BY admitted_at ASC, swarm_key ASC",
                     (state,),
                 ).fetchall()
+        return [dict(r) for r in rows]
+
+    def list_status_rows(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT swarm_key, btih, btmh, repo, revision, total_wanted, pinned, state "
+                "FROM swarms ORDER BY admitted_at ASC, swarm_key ASC"
+            ).fetchall()
         return [dict(r) for r in rows]
 
     def get_swarm(self, swarm_key: str) -> dict[str, Any] | None:
@@ -714,11 +735,12 @@ def compute_priority_key(
     seeders: int | None,
     size_bytes: int | None,
     swarm_key: str,
+    is_dataset: bool = False,
 ) -> tuple[int, int, int, int, str]:
     """Deterministic admission/eviction priority: pinned > official > fewest seeders > smallest > swarm_key."""
     return _PriorityKey(
         pinned_rank=0 if pinned else 1,
-        official_rank=0 if official else 1,
+        official_rank=2 if is_dataset else (0 if official else 1),
         seeders_rank=int(seeders) if seeders is not None else 1_000_000_000,
         size_rank=int(size_bytes) if size_bytes is not None else (1 << 62),
         swarm_key=swarm_key,
@@ -770,6 +792,9 @@ class Seedbox:
             parse_pubkey_or_npub(p) for p in self.config.publishers
         )
         self._static_pins: frozenset[str] = frozenset(self.config.pins)
+        self._trusted_crawlers: frozenset[str] = frozenset(
+            parse_pubkey_or_npub(c) for c in self.config.trusted_crawlers
+        )
         self._curator_trust_docs: dict[str, dict[str, Any]] = {}
         self._effective_publishers: frozenset[str] = self._static_publishers
         self._effective_ignored: frozenset[str] = frozenset()
@@ -787,6 +812,17 @@ class Seedbox:
         if not self._enforce_allowlist:
             return True
         return pubkey.strip().lower() in self._effective_publishers
+
+    def _is_release_eligible(self, body: Any, signer_hex: Any) -> bool:
+        ok, _reason = release_eligible(body, signer_hex, trusted_crawlers=self._trusted_crawlers)
+        return ok
+
+    def _is_row_eligible(self, row: Mapping[str, Any]) -> bool:
+        try:
+            body = json.loads(str(row["manifest_json"]))
+        except (ValueError, TypeError, KeyError):
+            return False
+        return self._is_release_eligible(body, str(row.get("pubkey") or ""))
 
     def _recompute_policy(self) -> None:
         policy = merge_trust_policies(
@@ -950,16 +986,18 @@ class Seedbox:
             _worker()
 
     def _enforce_live_revocations(self) -> int:
-        """Immediately unload active handles whose publisher was revoked/ignored (delete_files=False)."""
+        """Immediately unload active handles whose publisher was revoked/ignored or dataset is ineligible."""
         if self.store is None:
             return 0
         now = float(self._clock())
         revoked = 0
         for row in self.store.list_swarms(state="active"):
             key = str(row["swarm_key"])
-            if not self._is_publisher_authorized(str(row["pubkey"])):
+            ineligible = not self._is_row_eligible(row)
+            unauthorized = not self._is_publisher_authorized(str(row["pubkey"]))
+            if ineligible or unauthorized:
                 is_loaded = self.engine is not None and self.engine.has_torrent(key)
-                if not is_loaded and not self._curators:
+                if not ineligible and not is_loaded and not self._curators:
                     continue
                 if is_loaded and self.engine is not None:
                     with contextlib.suppress(KeyError, OSError, RuntimeError):
@@ -1038,7 +1076,18 @@ class Seedbox:
             )
         return resolved
 
-    def _is_pinned(self, *, swarm_key: str, btih: str, btmh: str, repo: str) -> bool:
+    def _is_pinned(
+        self,
+        *,
+        swarm_key: str,
+        btih: str,
+        btmh: str,
+        repo: str,
+        body: Any = None,
+        pubkey: str | None = None,
+    ) -> bool:
+        if body is not None and not self._is_release_eligible(body, pubkey):
+            return False
         pins = self._effective_pins
         if not pins:
             return False
@@ -1052,6 +1101,76 @@ class Seedbox:
 
     def _resume_path(self, swarm_key: str) -> Path:
         return self.resume_dir / f"{swarm_key}.fastresume"
+
+    def _bad_resume_path(self, swarm_key: str) -> Path:
+        return self.resume_dir / f"{swarm_key}.fastresume.bad"
+
+    def _drop_resume(self, swarm_key: str) -> None:
+        self._resume_path(swarm_key).unlink(missing_ok=True)
+        self._bad_resume_path(swarm_key).unlink(missing_ok=True)
+
+    def _quarantine_resume(self, swarm_key: str, size: int, reason: str) -> None:
+        src = self._resume_path(swarm_key)
+        dst = self._bad_resume_path(swarm_key)
+        try:
+            os.replace(src, dst)
+        except OSError as exc:
+            _LOG.warning(
+                "unreadable fastresume for %s (%d bytes, %s); could not keep a copy (%s), rechecking from metadata",
+                swarm_key,
+                size,
+                reason,
+                type(exc).__name__,
+            )
+        else:
+            _LOG.warning(
+                "unreadable fastresume for %s (%d bytes, %s); kept as .bad, rechecking from metadata",
+                swarm_key,
+                size,
+                reason,
+            )
+
+    def _load_resume_bytes(self, swarm_key: str) -> bytes | None:
+        res_path = self._resume_path(swarm_key)
+        try:
+            st = res_path.stat()
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            self._quarantine_resume(swarm_key, 0, type(exc).__name__)
+            return None
+        size = st.st_size
+        if size > MAX_RESUME_BYTES:
+            mb = size // (1024 * 1024)
+            try:
+                res_path.unlink(missing_ok=True)
+                _LOG.warning(
+                    "resume for %s is %d MB, over libtorrent's limit; removed, rechecking once; new saves are compact",
+                    swarm_key,
+                    mb,
+                )
+            except OSError as exc:
+                _LOG.warning(
+                    "resume for %s is %d MB, over libtorrent's limit; %s, rechecking once; new saves are compact",
+                    swarm_key,
+                    mb,
+                    type(exc).__name__,
+                )
+            return None
+        if size == 0:
+            self._quarantine_resume(swarm_key, 0, "empty file")
+            return None
+        try:
+            data = res_path.read_bytes()
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            self._quarantine_resume(swarm_key, size, type(exc).__name__)
+            return None
+        if not data:
+            self._quarantine_resume(swarm_key, 0, "empty file")
+            return None
+        return data
 
     def _metadata_path(self, swarm_key: str) -> Path:
         return self.metadata_dir / f"{swarm_key}.torrent"
@@ -1088,8 +1207,14 @@ class Seedbox:
         save_dir: Path,
         trackers: list[str],
         resume_data: bytes | None,
+        signer_pubkey: str = "",
     ) -> str:
         assert self.engine is not None
+        ok_elig, elig_reason = release_eligible(
+            body, signer_pubkey, trusted_crawlers=self._trusted_crawlers
+        )
+        if not ok_elig:
+            raise SeedboxError(f"refusing to add ineligible dataset to engine: {elig_reason}")
         save_dir.mkdir(parents=True, exist_ok=True)
         eff_trackers = _sanitize_seedbox_trackers(
             trackers,
@@ -1175,7 +1300,7 @@ class Seedbox:
             except OSError as exc:
                 _LOG.warning("failed removing evicted directory %s: %s", sp, exc)
                 continue
-            self._resume_path(ekey).unlink(missing_ok=True)
+            self._drop_resume(ekey)
             self.store.delete_swarm(ekey)
 
     def _start_after_curator_sync(self) -> Self:
@@ -1230,6 +1355,7 @@ class Seedbox:
                     and self._is_curator_dependent_pubkey(str(prow["pubkey"]))
                 )
                 and self._is_publisher_authorized(str(prow["pubkey"]))
+                and self._is_row_eligible(prow)
                 and prow.get("completed_at") is not None
             ):
                 self.store.set_swarm_state(str(prow["swarm_key"]), "active", updated_at=now)
@@ -1278,6 +1404,16 @@ class Seedbox:
                 except SeedboxMountError:
                     pass
                 continue
+            if not self._is_row_eligible(row):
+                _LOG.warning("skipping restore of ineligible dataset swarm %s", key)
+                self.store.set_swarm_state(key, "paused_revoked", updated_at=now)
+                try:
+                    u_dir = self._validate_contained_save_dir(rel_kind, key, str(row["save_path"]))
+                    if u_dir.exists():
+                        resumed_reserved += wanted
+                except SeedboxMountError:
+                    pass
+                continue
             if not self._is_publisher_authorized(str(row["pubkey"])):
                 if self._curators:
                     _LOG.warning("marking unauthorized publisher swarm %s paused_revoked", key)
@@ -1296,11 +1432,14 @@ class Seedbox:
             except SeedboxMountError as exc:
                 _LOG.warning("refusing to restore swarm %s: %s", key, exc)
                 continue
+            body = json.loads(str(row["manifest_json"]))
             is_pinned = self._is_pinned(
                 swarm_key=key,
                 btih=str(row["btih"]),
                 btmh=str(row["btmh"]),
                 repo=str(row["repo"]),
+                body=body,
+                pubkey=str(row["pubkey"]),
             )
             if bool(row["pinned"]) != is_pinned:
                 self.store.set_swarm_pinned(key, is_pinned, updated_at=now)
@@ -1321,17 +1460,15 @@ class Seedbox:
                     _LOG.warning("failed removing over-quota incomplete dir %s: %s", save_dir, exc)
                     self.store.set_swarm_state(key, "evicting", updated_at=now)
                     continue
-                self._resume_path(key).unlink(missing_ok=True)
+                self._drop_resume(key)
                 self.store.delete_swarm(key)
                 continue
             meta_path = self._metadata_path(key)
             if not meta_path.is_file():
                 self.store.set_swarm_state(key, "broken", updated_at=now)
                 continue
-            res_path = self._resume_path(key)
-            resume_bytes = res_path.read_bytes() if res_path.is_file() else None
+            resume_bytes = self._load_resume_bytes(key)
             torrent_bytes = meta_path.read_bytes()
-            body = json.loads(str(row["manifest_json"]))
             trackers = json.loads(str(row["trackers_json"]))
             added = False
             if resume_bytes is not None:
@@ -1345,15 +1482,15 @@ class Seedbox:
                         save_dir=save_dir,
                         trackers=trackers,
                         resume_data=resume_bytes,
+                        signer_pubkey=str(row["pubkey"]),
                     )
                     added = True
+                except safety.SafetyError as exc:
+                    _LOG.warning("marking swarm %s broken on restore failure: %s", key, exc)
+                    self.store.set_swarm_state(key, "broken", updated_at=now)
+                    continue
                 except (RuntimeError, ValueError, TypeError, OSError) as exc:
-                    _LOG.warning(
-                        "corrupt fastresume for %s (%s); removing and rechecking metadata",
-                        key,
-                        exc,
-                    )
-                    res_path.unlink(missing_ok=True)
+                    self._quarantine_resume(key, len(resume_bytes), type(exc).__name__)
             if not added:
                 try:
                     self._add_swarm_to_engine(
@@ -1365,6 +1502,7 @@ class Seedbox:
                         save_dir=save_dir,
                         trackers=trackers,
                         resume_data=None,
+                        signer_pubkey=str(row["pubkey"]),
                     )
                 except (
                     RuntimeError,
@@ -1428,7 +1566,7 @@ class Seedbox:
             _LOG.warning("stopping swarm %s: %s", key, reason)
             with contextlib.suppress(KeyError, OSError):
                 self.engine.remove_torrent(key, delete_files=False)
-            self._resume_path(key).unlink(missing_ok=True)
+            self._drop_resume(key)
             self.store.set_swarm_state(key, "broken", updated_at=float(self._clock()))
             return False
 
@@ -1441,6 +1579,7 @@ class Seedbox:
             )
             raw = meta_path.read_bytes()
             file_pairs: list[tuple[str, str]] = []
+            body: dict[str, Any] | None = None
             if str(row["release_kind"]) == "hybrid":
                 h_meta = parse_torrent(raw)
                 body = json.loads(str(row["manifest_json"]))
@@ -1508,7 +1647,11 @@ class Seedbox:
                         )
                     if not cand_path.is_file():
                         raise safety.SafetyError(f"missing expected file {torrent_path!r}")
-                    safety.validate_open_file(manifest_path, cand_path)
+                    safety.validate_open_file(
+                        manifest_path,
+                        cand_path,
+                        asset_type=manifest_asset_type(body),
+                    )
                 except (safety.SafetyError, OSError) as exc:
                     return _fail_broken(f"invalid model file {manifest_path} ({exc})")
         return True
@@ -1522,6 +1665,8 @@ class Seedbox:
         for key in self.engine.list_keys():
             try:
                 st = self.engine.status(key)
+                if st.state.rsplit(".", 1)[-1] in _CHECKING_RESUME_STATES:
+                    continue
                 if st.is_finished:
                     row = self.store.get_swarm(key)
                     if (
@@ -1534,7 +1679,14 @@ class Seedbox:
                 buf = await self.engine.save_resume_data(key, timeout=10.0)
                 _atomic_write_bytes(self._resume_path(key), buf)
                 saved += 1
-            except (KeyError, TimeoutError, OSError, RuntimeError):
+            except KeyError:
+                continue
+            except (TimeoutError, OSError, RuntimeError) as exc:
+                _LOG.warning(
+                    "could not save fastresume for %s (%s); keeping the previous file",
+                    key,
+                    type(exc).__name__,
+                )
                 continue
         return saved
 
@@ -1561,6 +1713,8 @@ class Seedbox:
                 continue
             try:
                 body = verify_manifest_event(ev)
+                if not self._is_release_eligible(body, ev.pubkey):
+                    continue
                 is_ext = is_ext_btv1_manifest(body)
                 primary = primary_torrent_entry(body)
                 btih = str(primary["btih"]).lower()
@@ -1760,6 +1914,8 @@ class Seedbox:
         btmh = str(row["btmh"])
         body = json.loads(str(row["manifest_json"]))
         ev = Event.from_dict(json.loads(str(row["event_json"])))
+        if not self._is_release_eligible(body, ev.pubkey):
+            return None
         trackers = json.loads(str(row["trackers_json"]))
 
         meta_path = self._metadata_path(swarm_key)
@@ -1877,7 +2033,7 @@ class Seedbox:
             shutil.rmtree(save_dir, ignore_errors=False)
         if save_dir.exists():
             raise SeedboxError(f"failed to physically delete evicted swarm directory: {save_dir}")
-        self._resume_path(key).unlink(missing_ok=True)
+        self._drop_resume(key)
         self.store.delete_swarm(key)
 
     def _pending_unwritten_bytes(self) -> int:
@@ -1916,11 +2072,14 @@ class Seedbox:
         self._finish_crash_evictions()
         for arow in self.store.list_swarms(state="active"):
             akey = str(arow["swarm_key"])
+            a_body = json.loads(str(arow["manifest_json"]))
             now_pin = self._is_pinned(
                 swarm_key=akey,
                 btih=str(arow["btih"]),
                 btmh=str(arow["btmh"]),
                 repo=str(arow["repo"]),
+                body=a_body,
+                pubkey=str(arow["pubkey"]),
             )
             if bool(arow["pinned"]) != now_pin:
                 self.store.set_swarm_pinned(akey, now_pin, updated_at=now)
@@ -1930,6 +2089,8 @@ class Seedbox:
             if self.shutdown_event.is_set():
                 break
             if not self._is_publisher_authorized(str(prow["pubkey"])):
+                continue
+            if not self._is_row_eligible(prow):
                 continue
             pkey = str(prow["swarm_key"])
             rel_kind = str(prow["release_kind"])
@@ -1952,44 +2113,50 @@ class Seedbox:
             torrent_bytes = meta_path.read_bytes()
             body = json.loads(str(prow["manifest_json"]))
             trackers = json.loads(str(prow["trackers_json"]))
-            res_path = self._resume_path(pkey)
-            resume_bytes = res_path.read_bytes() if res_path.is_file() else None
+            resume_bytes = self._load_resume_bytes(pkey)
             now_pin = self._is_pinned(
                 swarm_key=pkey,
                 btih=str(prow["btih"]),
                 btmh=str(prow["btmh"]),
                 repo=str(prow["repo"]),
+                body=body,
+                pubkey=str(prow["pubkey"]),
             )
             added = False
-            try:
-                self._add_swarm_to_engine(
-                    release_kind=rel_kind,
-                    swarm_key=pkey,
-                    btih=str(prow["btih"]),
-                    torrent_bytes=torrent_bytes,
-                    body=body,
-                    save_dir=save_dir,
-                    trackers=trackers,
-                    resume_data=resume_bytes,
-                )
-                added = True
-            except (RuntimeError, ValueError, TypeError, safety.SafetyError, OSError):
-                if resume_bytes is not None:
-                    res_path.unlink(missing_ok=True)
-                    with contextlib.suppress(
-                        RuntimeError, ValueError, TypeError, safety.SafetyError, OSError
-                    ):
-                        self._add_swarm_to_engine(
-                            release_kind=rel_kind,
-                            swarm_key=pkey,
-                            btih=str(prow["btih"]),
-                            torrent_bytes=torrent_bytes,
-                            body=body,
-                            save_dir=save_dir,
-                            trackers=trackers,
-                            resume_data=None,
-                        )
-                        added = True
+            if resume_bytes is not None:
+                try:
+                    self._add_swarm_to_engine(
+                        release_kind=rel_kind,
+                        swarm_key=pkey,
+                        btih=str(prow["btih"]),
+                        torrent_bytes=torrent_bytes,
+                        body=body,
+                        save_dir=save_dir,
+                        trackers=trackers,
+                        resume_data=resume_bytes,
+                        signer_pubkey=str(prow["pubkey"]),
+                    )
+                    added = True
+                except safety.SafetyError:
+                    continue
+                except (RuntimeError, ValueError, TypeError, OSError) as exc:
+                    self._quarantine_resume(pkey, len(resume_bytes), type(exc).__name__)
+            if not added:
+                with contextlib.suppress(
+                    RuntimeError, ValueError, TypeError, safety.SafetyError, OSError
+                ):
+                    self._add_swarm_to_engine(
+                        release_kind=rel_kind,
+                        swarm_key=pkey,
+                        btih=str(prow["btih"]),
+                        torrent_bytes=torrent_bytes,
+                        body=body,
+                        save_dir=save_dir,
+                        trackers=trackers,
+                        resume_data=None,
+                        signer_pubkey=str(prow["pubkey"]),
+                    )
+                    added = True
             if not added:
                 continue
             self.store.set_swarm_pinned(pkey, now_pin, updated_at=now)
@@ -2013,16 +2180,39 @@ class Seedbox:
         for row in discovered:
             if not self._is_publisher_authorized(str(row["pubkey"])):
                 continue
+            try:
+                cand_body = json.loads(str(row["manifest_json"]))
+            except (ValueError, TypeError):
+                continue
+            if not self._is_release_eligible(cand_body, str(row["pubkey"])):
+                continue
             key = str(row["swarm_key"])
             btih = str(row["btih"])
             btmh = str(row["btmh"])
             repo = str(row["repo"])
-            pinned = self._is_pinned(swarm_key=key, btih=btih, btmh=btmh, repo=repo)
-            official = str(row["pubkey"]) in self._effective_official_publishers
+            row_is_dataset = is_dataset_body(cand_body)
+            pinned = self._is_pinned(
+                swarm_key=key,
+                btih=btih,
+                btmh=btmh,
+                repo=repo,
+                body=cand_body,
+                pubkey=str(row["pubkey"]),
+            )
+            official = (
+                False
+                if row_is_dataset
+                else (str(row["pubkey"]) in self._effective_official_publishers)
+            )
             s_cnt = seeder_counts.get(btih)
             est = int(row["estimated_bytes"]) if row["estimated_bytes"] is not None else None
             pk = compute_priority_key(
-                pinned=pinned, official=official, seeders=s_cnt, size_bytes=est, swarm_key=key
+                pinned=pinned,
+                official=official,
+                seeders=s_cnt,
+                size_bytes=est,
+                swarm_key=key,
+                is_dataset=row_is_dataset,
             )
             last_fail = row.get("last_meta_fail_at")
             sort_key = (
@@ -2099,12 +2289,14 @@ class Seedbox:
                 skipped += 1
                 continue
 
+            cand_is_dataset = is_dataset_body(body_preview)
             cand_prio = compute_priority_key(
                 pinned=pinned,
                 official=official,
                 seeders=s_cnt,
                 size_bytes=total_wanted,
                 swarm_key=key,
+                is_dataset=cand_is_dataset,
             )
 
             reserved = self.store.total_reserved_bytes()
@@ -2124,12 +2316,18 @@ class Seedbox:
                 for arow in active_rows:
                     if not self._is_publisher_authorized(str(arow["pubkey"])):
                         continue
+                    a_body = json.loads(str(arow["manifest_json"]))
+                    a_is_dataset = is_dataset_body(a_body)
+                    if cand_is_dataset and not a_is_dataset:
+                        continue
                     # D7: recompute dynamic pin state instead of OR'ing stale DB row["pinned"]!
                     a_pinned = self._is_pinned(
                         swarm_key=str(arow["swarm_key"]),
                         btih=str(arow["btih"]),
                         btmh=str(arow["btmh"]),
                         repo=str(arow["repo"]),
+                        body=a_body,
+                        pubkey=str(arow["pubkey"]),
                     )
                     if a_pinned:
                         continue
@@ -2141,10 +2339,15 @@ class Seedbox:
                         continue
                     a_prio = compute_priority_key(
                         pinned=False,
-                        official=str(arow["pubkey"]) in self._effective_official_publishers,
+                        official=(
+                            False
+                            if a_is_dataset
+                            else (str(arow["pubkey"]) in self._effective_official_publishers)
+                        ),
                         seeders=seeder_counts.get(str(arow["btih"]), arow["seeders"]),
                         size_bytes=int(arow["total_wanted"]),
                         swarm_key=str(arow["swarm_key"]),
+                        is_dataset=a_is_dataset,
                     )
                     if a_prio > cand_prio:
                         evictable.append((a_prio, arow))
@@ -2199,6 +2402,9 @@ class Seedbox:
             save_dir = self._swarm_save_dir(str(row["release_kind"]), key)
             trackers = json.loads(str(row["trackers_json"]))
             body = json.loads(str(row["manifest_json"]))
+            if not self._is_release_eligible(body, str(row["pubkey"])):
+                skipped += 1
+                continue
             self.store.upsert_swarm(
                 swarm_key=key,
                 release_kind=str(row["release_kind"]),
@@ -2228,6 +2434,7 @@ class Seedbox:
                     save_dir=save_dir,
                     trackers=trackers,
                     resume_data=None,
+                    signer_pubkey=str(row["pubkey"]),
                 )
             except BaseException:
                 self.store.delete_swarm(key)
@@ -2248,6 +2455,22 @@ class Seedbox:
         rec = await self.reconcile_once()
         saved_resume = await self.save_all_resume_data()
         return {"synced": synced, "saved_resume": saved_resume, **rec}
+
+    def progress_rows(self) -> list[dict[str, Any]]:
+        store, engine = self.store, self.engine
+        if store is None or engine is None:
+            raise RuntimeError("seedbox is not running")
+        rows = store.list_status_rows()
+        for row in rows:
+            key = str(row["swarm_key"])
+            eng_st = None
+            try:
+                if engine.has_torrent(key):
+                    eng_st = engine.status(key)
+            except (KeyError, RuntimeError):
+                eng_st = None
+            row["engine"] = eng_st
+        return rows
 
     def status_snapshot(self) -> dict[str, Any]:
         assert self.store is not None and self.engine is not None

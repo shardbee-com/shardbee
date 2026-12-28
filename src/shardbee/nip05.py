@@ -15,6 +15,7 @@ from urllib.parse import quote, urlsplit
 from shardbee import constants, net, safety
 
 MAX_BADGE_DOMAIN_LEN = 64
+MAX_BADGE_NAME_LEN = 32
 
 _LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
 _NIP05_NAME_RE = re.compile(r"^[a-z0-9._-]+\Z")
@@ -29,6 +30,7 @@ def _extract_host(url: str) -> str:
 _OF_HOST = _extract_host(constants.DEFAULT_OF_API)
 _PF_HOST = _extract_host(constants.DEFAULT_PF_API)
 _REFUSED_API_HOSTS: tuple[str, ...] = tuple(h for h in (_OF_HOST, _PF_HOST) if h)
+DISPOSABLE_BADGE_DOMAINS: frozenset[str] = frozenset({"sslip.io", "nip.io", "lhr.life"})
 
 
 @dataclass(frozen=True)
@@ -78,16 +80,28 @@ def parse_address(raw: str) -> tuple[str, str] | None:
     return name, domain
 
 
-def is_refused_domain(domain: str) -> bool:
-    """Return True if *domain* is reserved/refused for catalog domain badges."""
+def is_disposable_badge_domain(domain: str) -> bool:
+    """Return True if *domain* matches a refused temporary/disposable badge provider."""
     if not isinstance(domain, str) or not domain:
         return False
     low = domain.lower().rstrip(".")
+    return any(low == host or low.endswith("." + host) for host in DISPOSABLE_BADGE_DOMAINS)
+
+
+def _is_reserved_domain(low: str) -> bool:
     if constants.APP_NAME in low:
         return True
     if _OF_HOST and _OF_HOST in low:
         return True
     return any(low == host or low.endswith("." + host) for host in _REFUSED_API_HOSTS)
+
+
+def is_refused_domain(domain: str) -> bool:
+    """Return True if *domain* is reserved/refused for catalog domain badges."""
+    if not isinstance(domain, str) or not domain:
+        return False
+    low = domain.lower().rstrip(".")
+    return _is_reserved_domain(low) or is_disposable_badge_domain(low)
 
 
 def parse_root_claim(raw: str) -> str | None:
@@ -99,6 +113,52 @@ def parse_root_claim(raw: str) -> str | None:
     if name != "_" or is_refused_domain(domain):
         return None
     return domain
+
+
+def _is_refused_name(name: str) -> bool:
+    if constants.APP_NAME in name:
+        return True
+    return any(host in name for host in _REFUSED_API_HOSTS)
+
+
+def parse_badge_claim(raw: str, *, allow_disposable: bool = False) -> str | None:
+    """Normalize a root (`example.org` / `_@example.org`) or named (`alice@example.org`) claim."""
+    if not isinstance(raw, str) or not raw or not raw.isascii():
+        return None
+    if "@" not in raw:
+        domain = parse_domain(raw)
+        if domain is None or _is_reserved_domain(domain):
+            return None
+        if not allow_disposable and is_disposable_badge_domain(domain):
+            return None
+        return domain
+    if raw.count("@") > 1:
+        return None
+    raw_name, raw_domain = raw.split("@", 1)
+    name = raw_name.lower()
+    if not name or len(name) > MAX_BADGE_NAME_LEN or not _NIP05_NAME_RE.match(name):
+        return None
+    domain = parse_domain(raw_domain)
+    if domain is None or _is_reserved_domain(domain):
+        return None
+    if not allow_disposable and is_disposable_badge_domain(domain):
+        return None
+    if name == "_":
+        return domain
+    if _is_refused_name(name):
+        return None
+    return f"{name}@{domain}"
+
+
+def split_badge_claim(claim: str) -> tuple[str, str]:
+    """Split a badge claim into ``(name, domain)``, returning ``_`` for root claims."""
+    norm = parse_badge_claim(claim)
+    if norm is None:
+        raise ValueError(f"invalid badge claim: {claim!r}")
+    if "@" in norm:
+        name, domain = norm.split("@", 1)
+        return name, domain
+    return "_", norm
 
 
 def fetch_name(

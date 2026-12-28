@@ -295,6 +295,51 @@ def test_publisher_identity_unit_and_seeder_npub_parity() -> None:
         assert id_bad["domain"] is None
         assert id_bad["nip05"] is None
 
+    # Named claims produce status="nip05", domain=None, full address in label & nip05, exact note <= 240
+    id_named = identity.publisher_identity(
+        random_hex, featured=False, verified_domain="Alice@Example.ORG"
+    )
+    assert id_named == {
+        "status": "nip05",
+        "label": "alice@example.org",
+        "domain": None,
+        "nip05": "alice@example.org",
+        "note": (
+            "example.org lists this publisher ID as alice. "
+            "That doesn't tell you whether the models are safe or good."
+        ),
+    }
+
+    name32 = "a" * 32
+    id_named_max = identity.publisher_identity(
+        random_hex, featured=True, verified_domain=f"{name32}@{dom64}"
+    )
+    assert id_named_max["status"] == "nip05"
+    assert id_named_max["label"] == f"{name32}@{dom64}"
+    assert id_named_max["domain"] is None
+    assert id_named_max["nip05"] == f"{name32}@{dom64}"
+    assert id_named_max["note"] == (
+        f"{dom64} lists this publisher ID as {name32}. "
+        "That doesn't tell you whether the models are safe or good. "
+        "This catalog's operator features this publisher."
+    )
+    assert len(id_named_max["note"]) <= 240
+
+    # Official keys still ignore named claims
+    id_seeder_named = identity.publisher_identity(seeder_hex, verified_domain="alice@example.org")
+    assert id_seeder_named == id_seeder
+
+    # Refused/overlong named claims fall back to independent
+    for bad_named in (
+        "shardbee@example.org",
+        f"{'a' * 33}@example.org",
+        "a@b@example.org",
+    ):
+        id_bad_n = identity.publisher_identity(random_hex, verified_domain=bad_named)
+        assert id_bad_n["status"] == "independent", (bad_named, id_bad_n)
+        assert id_bad_n["domain"] is None
+        assert id_bad_n["nip05"] is None
+
 
 def test_publisher_identity_integration_crawler_trust_and_empty_404(
     monkeypatch: pytest.MonkeyPatch,

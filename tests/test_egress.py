@@ -234,7 +234,11 @@ def test_reserved_and_malformed_domains_return_refused_without_lookup() -> None:
                     "Example.ORG",
                     "example.org.",
                     "bad domain",
-                    "a@b.org",
+                    "_@example.org",
+                    "Alice@example.org",
+                    "a@b@example.org",
+                    "shardbee@example.org",
+                    f"{'a' * 33}@example.org",
                     "",
                 ):
                     res = await egress.check(bad_domain, socket_path=sock_path)
@@ -994,5 +998,52 @@ def test_multi_ip_unresponsive_frees_slot_within_one_budget(
                 mode["ips"] = []
                 res2 = await egress.check("next.example", socket_path=sock_path, timeout_s=2.0)
                 assert res2.kind == "transient" and res2.error_class == "dns"
+
+    asyncio.run(_run())
+
+
+def test_named_claim_fetches_that_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str, str, str | None]] = []
+    pk_alice = "a" * 64
+    pk_root = "b" * 64
+
+    def _fake_fetch_name(
+        domain: str,
+        name: str,
+        *,
+        timeout_s: float = 5.0,
+        max_bytes: int = 65_536,
+        resolver: Any = None,
+        allow_loopback: bool = False,
+        base_url: str | None = None,
+        source_ip: str | None = None,
+    ) -> nip05.Nip05Result:
+        calls.append((domain, name, source_ip))
+        if domain == "example.org" and name == "alice":
+            return nip05.Nip05Result("found", pk_alice, "ok")
+        if domain == "example.org" and name == "_":
+            return nip05.Nip05Result("found", pk_root, "ok")
+        return nip05.Nip05Result("absent", None, "absent")
+
+    monkeypatch.setattr(egress.nip05, "fetch_name", _fake_fetch_name)
+
+    async def _run() -> None:
+        with _short_sock_path() as sock_path:
+            srv = egress.EgressServer(
+                source_ip=constants.DEFAULT_PROXY_HOST,
+                socket_path=sock_path,
+                bind_check=lambda _ip: True,
+            )
+            async with srv:
+                r_named = await egress.check("alice@example.org", socket_path=sock_path)
+                assert r_named.kind == "found" and r_named.pubkey == pk_alice
+
+                r_root = await egress.check("example.org", socket_path=sock_path)
+                assert r_root.kind == "found" and r_root.pubkey == pk_root
+
+        assert calls == [
+            ("example.org", "alice", constants.DEFAULT_PROXY_HOST),
+            ("example.org", "_", constants.DEFAULT_PROXY_HOST),
+        ]
 
     asyncio.run(_run())

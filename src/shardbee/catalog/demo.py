@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import io
 import json
@@ -18,11 +19,13 @@ from shardbee.bounty.events import (
 )
 from shardbee.catalog.indexer import CatalogIndexer
 from shardbee.constants import (
+    DATASET_MANIFEST_SCHEMA,
     MANIFEST_SCHEMA,
     PROFILE_NATIVE,
     PROFILE_OF_CANONICAL,
     PROFILE_PF_HYBRID,
 )
+from shardbee.curator import build_curator_review_event
 from shardbee.manifest import (
     build_manifest_event,
     build_refs_event,
@@ -230,6 +233,147 @@ def demo_featured_pubkeys() -> frozenset[str]:
     return frozenset(
         {demo_keypair("publisher-labs").pubkey_hex, demo_keypair("publisher-bridge").pubkey_hex}
     )
+
+
+def demo_trusted_crawlers() -> frozenset[str]:
+    return frozenset({demo_keypair("dataset-crawler").pubkey_hex})
+
+
+def demo_curators() -> tuple[str, ...]:
+    return (demo_keypair("curator").pubkey_hex,)
+
+
+def _pack_dataset(
+    kp: KeyPair,
+    *,
+    repo: str,
+    lic: str,
+    files_map: dict[str, bytes],
+    created_at: int,
+    label: str,
+    summary: str,
+    size_category: str | None = None,
+    skipped: dict[str, int] | None = None,
+    commit: str | None = None,
+) -> tuple[Event, dict[str, Any], Event]:
+    rels = sorted(files_map, key=lambda p: torrent_order(p.split("/")))
+    safety.validate_path_set(rels)
+    roles = {p: safety.classify_dataset_file_role(p) for p in rels}
+    sources = [(p.split("/"), lambda b=files_map[p]: io.BytesIO(b)) for p in rels]
+    hashed = hash_sources_once(
+        sources,
+        piece_length(sum(len(files_map[p]) for p in rels)),
+        compute_sums=True,
+        pad_style="pf",
+    )
+    f_entries = sort_manifest_files(
+        [
+            {
+                "path": p,
+                "size": hashed.file_sizes[p],
+                "sha256": hashed.file_hashes[p],
+                "role": roles[p],
+                **({"pieces_root": hashed.file_roots[p].hex()} if hashed.file_sizes[p] > 0 else {}),
+            }
+            for p in rels
+        ]
+    )
+    ds_meta: dict[str, Any] = {"skipped": skipped or {"files": 0, "bytes": 0}}
+    if size_category is not None:
+        ds_meta["size_category"] = size_category
+    draft: dict[str, Any] = {
+        "schema": DATASET_MANIFEST_SCHEMA,
+        "repo": repo,
+        "files": f_entries,
+        "license": lic,
+        "dataset": ds_meta,
+        "ext": {"summary": summary},
+    }
+    if commit is not None:
+        hf_name = repo.removeprefix("datasets/")
+        draft["hf_origin"] = {
+            "repo": hf_name,
+            "repo_type": "dataset",
+            "commit": commit,
+            "upstream_digest_alg": "sha256",
+        }
+        rev, profile = commit, PROFILE_PF_HYBRID
+        t_name = profile_torrent_name(profile, repo=hf_name, revision=rev)
+    else:
+        rev, profile = derive_native_revision(draft), PROFILE_NATIVE
+        t_name = profile_torrent_name(profile, repo=repo, revision=rev)
+    raw_t, _, btih, btmh = finalize_hybrid_torrent(t_name, hashed, list(DEMO_TRACKERS))
+    body = {
+        **draft,
+        "revision": rev,
+        "torrents": [{"btih": btih, "btmh": btmh, "profile": profile, "role": "own"}],
+        "torrent_file": make_torrent_file_entry(raw_t),
+        "web_seeds": [],
+        "trackers": list(DEMO_TRACKERS),
+    }
+    return (
+        build_manifest_event(kp, body, created_at=created_at, aux_rand=_aux(label)),
+        body,
+        build_refs_event(kp, repo, {"main": rev}, asset_type="dataset", created_at=created_at + 5),
+    )
+
+
+@functools.lru_cache(maxsize=1)
+def _build_demo_datasets() -> tuple[tuple[Event, ...], tuple[Event, ...]]:
+    ds_crawler, ds_indie, curator, t0 = (
+        demo_keypair("dataset-crawler"),
+        demo_keypair("dataset-indie"),
+        demo_keypair("curator"),
+        DEMO_BASE_TS,
+    )
+    d1_ev, _, d1_refs = _pack_dataset(
+        ds_crawler,
+        repo="datasets/open-data/web-code-sample",
+        lic="ODC-By-1.0",
+        commit=_h64("commit:ds-web-code")[:40],
+        created_at=t0 + 850,
+        label="ds1",
+        size_category="1M<n<10M",
+        skipped={"files": 1, "bytes": 128},
+        summary="Sample Parquet dataset released under an open license for demo mode.",
+        files_map={
+            "README.md": b"# Web Code Sample\n\nSynthetic demo dataset.\n",
+            "LICENSE": b"ODC-By-1.0\n",
+            "data/train-00000.parquet": b"PAR1" + (b"shardbee-demo-ds" * 256) + b"PAR1",
+        },
+    )
+    d2_ev, d2_body, d2_refs = _pack_dataset(
+        ds_indie,
+        repo="datasets/community/dialogue-archive",
+        lic="CC-BY-NC-4.0",
+        created_at=t0 + 880,
+        label="ds2",
+        size_category="100K<n<1M",
+        summary="Independent sample JSONL dataset with a non-commercial license.",
+        files_map={
+            "README.md": b"# Dialogue Archive\n\nSynthetic independent demo dataset.\n",
+            "data/records.jsonl": b'{"prompt":"hello","reply":"world"}\n' * 32,
+        },
+    )
+    review_ev, _ = build_curator_review_event(
+        curator,
+        [
+            {
+                "crawler": ds_indie.pubkey_hex,
+                "btih": d2_body["torrents"][0]["btih"],
+                "candidate_sha256": manifest_digest(d2_body),
+                "repo": d2_body["repo"],
+                "action": "approve",
+                "decided_at": t0 + 900,
+            }
+        ],
+        created_at=t0 + 900,
+    )
+    return (d1_ev, d1_refs, d2_ev, d2_refs), (review_ev,)
+
+
+def build_demo_curator_events() -> list[Event]:
+    return list(_build_demo_datasets()[1])
 
 
 def build_demo_events() -> list[Event]:
@@ -588,6 +732,8 @@ def build_demo_events() -> list[Event]:
                     created_at=sat + 1000,
                 )
             )
+    ds_events, _ = _build_demo_datasets()
+    evs.extend(ds_events)
     return evs
 
 
@@ -596,4 +742,5 @@ def seed_demo_indexer(indexer: CatalogIndexer) -> list[Event]:
     stats = indexer.ingest_events(events)
     if stats.rejected or stats.dropped_kind or stats.dropped_future or stats.dropped_cap:
         raise RuntimeError(f"demo showcase seed failed verification: {stats}")
+    indexer.ingest_curator_events(build_demo_curator_events(), now=DEMO_BASE_TS + 900)
     return events

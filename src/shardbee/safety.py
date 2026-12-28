@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 import ipaddress
 import json
 import os
@@ -109,6 +110,7 @@ BLOCKED_EXTENSIONS = frozenset(
         ".rar",
     }
 )
+SAFETENSORS_EXTENSIONS = (".safetensors", ".st")
 DOC_SIDECAR_EXTENSIONS = frozenset({".nfo", ".sfv", ".md5", ".sha1", ".sha256", ".sha512"})
 ALLOWED_TEXT_EXTENSIONS = (
     frozenset(
@@ -121,6 +123,25 @@ ALLOWED_LICENSE_NAMES = frozenset(
 )
 CHECKSUM_NAMES = frozenset({"SHA256SUMS", "MD5SUMS", "SHA1SUMS", "SHA512SUMS"})
 ALLOWED_PROTOBUF_NAMES = frozenset({"tokenizer.model", "tokenizer.model.v3", "spiece.model"})
+DATASET_LICENSE_STEMS = frozenset({"LICENSE", "LICENCE", "NOTICE", "COPYING"})
+DATASET_CONFIG_JSON_NAMES = frozenset(
+    {
+        "dataset_info.json",
+        "dataset_infos.json",
+        "dataset_dict.json",
+        "state.json",
+        "manifest.json",
+        "schema.json",
+        "metadata.json",
+        "croissant.json",
+    }
+)
+DATASET_CHECKSUM_EXTENSIONS = frozenset({".sha256", ".md5", ".sha1", ".sha512"})
+DATASET_ARROW_EXTENSIONS = frozenset({".arrow", ".ipc", ".feather"})
+DATASET_TEXT_DATA_EXTENSIONS = frozenset({".jsonl", ".ndjson", ".json", ".csv", ".tsv", ".txt"})
+DATASET_NON_DATA_MAX_BYTES = 32 * 1024 * 1024
+DATASET_SQL_MAX_BYTES = 1 * 1024 * 1024
+DATASET_READ_CHUNK_BYTES = 1024 * 1024
 _ST_DTYPE_BITS = {
     "BOOL": 8,
     "U8": 8,
@@ -222,7 +243,7 @@ def classify_file_role(path: str) -> str:
     lower, suffix = name.lower(), Path(name.lower()).suffix
     if suffix in BLOCKED_EXTENSIONS:
         raise SafetyError(f"blocked file extension {suffix!r}: {path}")
-    if suffix in (".safetensors", ".gguf", ".basalt"):
+    if suffix in (*SAFETENSORS_EXTENSIONS, ".gguf", ".basalt"):
         return "weights"
     if suffix == ".npz":
         return "config"
@@ -253,6 +274,52 @@ def classify_ext_v1_file_role(path: str) -> str:
     if path == ".gitattributes":
         return "doc"
     return classify_file_role(path)
+
+
+def classify_dataset_file_role(path: str) -> str:
+    """Classify a dataset file path into license, doc, config, or data (first match wins)."""
+    parts = validate_rel_path(path)
+    if any(seg.startswith(".") for seg in parts):
+        raise SafetyError(f"hidden file not allowed in dataset: {path}")
+    name = parts[-1]
+    lower = name.lower()
+    suffix = Path(lower).suffix
+    upper = name.upper()
+    stem_upper = Path(name).stem.upper()
+
+    if upper in DATASET_LICENSE_STEMS or (
+        suffix in (".txt", ".md") and stem_upper in DATASET_LICENSE_STEMS
+    ):
+        return "license"
+    if (
+        upper in ("README", "README.TXT")
+        or suffix in (".md", ".markdown")
+        or upper in CHECKSUM_NAMES
+        or suffix in DATASET_CHECKSUM_EXTENSIONS
+    ):
+        return "doc"
+    if suffix in (".yaml", ".yml"):
+        return "config"
+    if lower in DATASET_CONFIG_JSON_NAMES:
+        return "config"
+    if suffix == ".sql":
+        return "doc"
+    if suffix == ".parquet":
+        return "data"
+    if suffix in DATASET_ARROW_EXTENSIONS:
+        return "data"
+    if suffix in DATASET_TEXT_DATA_EXTENSIONS:
+        return "data"
+    raise SafetyError(f"unsupported dataset file type: {path}")
+
+
+def dataset_file_max_bytes(path: str, role: str) -> int | None:
+    """Return per-file byte limit for non-data dataset files, or None for data files."""
+    if role == "data":
+        return None
+    if path.lower().endswith(".sql"):
+        return DATASET_SQL_MAX_BYTES
+    return DATASET_NON_DATA_MAX_BYTES
 
 
 def validate_local_file(root: Path, rel_path: str) -> Path:
@@ -909,7 +976,7 @@ def validate_text_payload(rel_path: str, data: bytes) -> None:
 def _validate_by_kind(rel_path: str, data: bytes, file_size: int, *, stream_prefix: bool) -> str:
     role = classify_file_role(rel_path)
     lower, suffix = Path(rel_path).name.lower(), Path(rel_path.lower()).suffix
-    if suffix == ".safetensors":
+    if suffix in SAFETENSORS_EXTENSIONS:
         validate_safetensors_header(data, file_size)
     elif suffix == ".gguf":
         validate_gguf_header(data, file_size)
@@ -940,9 +1007,154 @@ def validate_file_bytes(rel_path: str, data: bytes) -> str:
     return _validate_by_kind(rel_path, data, len(data), stream_prefix=False)
 
 
-def validate_open_fd(rel_path: str, fd: int) -> str:
+class DatasetFileChecker:
+    """Bounded-memory streaming validator for dataset files (first/last 8 bytes + incremental UTF-8)."""
+
+    def __init__(self, path: str, size: int) -> None:
+        if isinstance(size, bool) or not isinstance(size, int) or size < 0:
+            raise SafetyError(f"{path}: invalid file size {size!r}")
+        self.path = path
+        self.size = size
+        self.role = classify_dataset_file_role(path)
+        if self.role == "data" and size == 0:
+            raise SafetyError(f"{path}: dataset data file cannot be empty")
+        max_sz = dataset_file_max_bytes(path, self.role)
+        if max_sz is not None and size > max_sz:
+            raise SafetyError(f"{path}: exceeds {max_sz}-byte limit")
+        suffix = Path(path.lower()).suffix
+        if suffix == ".parquet":
+            self.kind = "parquet"
+            if size < 12:
+                raise SafetyError(f"{path}: Parquet file shorter than 12 bytes")
+        elif suffix in DATASET_ARROW_EXTENSIONS:
+            self.kind = "arrow"
+            if size < 8:
+                raise SafetyError(f"{path}: Arrow/IPC file shorter than 8 bytes")
+        else:
+            self.kind = "text"
+        self._head = bytearray()
+        self._tail = bytearray()
+        self._seen = 0
+        self._head_checked = False
+        self._decoder = (
+            codecs.getincrementaldecoder("utf-8")(errors="strict") if self.kind == "text" else None
+        )
+
+    def feed(self, chunk: bytes | bytearray | memoryview) -> None:
+        if not chunk:
+            return
+        data = chunk if isinstance(chunk, (bytes, bytearray)) else bytes(chunk)
+        n = len(data)
+        self._seen += n
+        if self._seen > self.size:
+            raise SafetyError(f"{self.path}: exceeded declared size {self.size}")
+        if len(self._head) < 8:
+            self._head.extend(data[: 8 - len(self._head)])
+        if n >= 8:
+            self._tail[:] = data[-8:]
+        else:
+            keep = 8 - n
+            prefix = self._tail[-keep:] if len(self._tail) > keep else self._tail
+            self._tail[:] = prefix + data
+
+        if self.kind == "parquet":
+            if not self._head_checked and len(self._head) >= 4:
+                if bytes(self._head[:4]) != b"PAR1":
+                    raise SafetyError(f"{self.path}: invalid Parquet header magic")
+                self._head_checked = True
+        elif self.kind == "arrow":
+            if not self._head_checked and len(self._head) >= 4:
+                if bytes(self._head[:4]) == b"\xff\xff\xff\xff":
+                    self._head_checked = True
+                elif len(self._head) >= 6:
+                    if bytes(self._head[:6]) == b"ARROW1":
+                        if self.size < 18:
+                            raise SafetyError(f"{self.path}: Arrow file shorter than 18 bytes")
+                        self._head_checked = True
+                    else:
+                        raise SafetyError(f"{self.path}: invalid Arrow/IPC header magic")
+                elif not b"ARROW1".startswith(bytes(self._head)):
+                    raise SafetyError(f"{self.path}: invalid Arrow/IPC header magic")
+        else:
+            if b"\x00" in data:
+                raise SafetyError(f"{self.path}: NUL byte in text file")
+            if len(self._head) >= 2 and bytes(self._head[:2]) == b"#!":
+                raise SafetyError(f"{self.path}: shebang not allowed in text file")
+            if len(self._head) >= 4 and looks_like_zip(bytes(self._head[:4])):
+                raise SafetyError(f"{self.path}: ZIP archive magic in text file")
+            try:
+                assert self._decoder is not None
+                self._decoder.decode(data, final=False)
+            except UnicodeDecodeError as exc:
+                raise SafetyError(f"{self.path}: invalid UTF-8: {exc}") from exc
+
+    def _check_final_head_tail(self) -> None:
+        head, tail = bytes(self._head), bytes(self._tail)
+        if self.kind == "parquet":
+            if self.size < 12 or head[:4] != b"PAR1" or tail[-4:] != b"PAR1":
+                raise SafetyError(f"{self.path}: invalid Parquet magic header or footer")
+        elif self.kind == "arrow":
+            is_file = self.size >= 18 and head[:6] == b"ARROW1" and tail[-6:] == b"ARROW1"
+            is_stream = self.size >= 8 and head[:4] == b"\xff\xff\xff\xff"
+            if not (is_file or is_stream):
+                raise SafetyError(f"{self.path}: invalid Arrow/IPC magic header or footer")
+        else:
+            if head.startswith(b"#!") or looks_like_zip(head):
+                raise SafetyError(f"{self.path}: disallowed prefix in text file")
+
+    def check_head_tail(self, head: bytes, tail: bytes) -> str:
+        if self.kind not in ("parquet", "arrow"):
+            raise SafetyError(f"{self.path}: head/tail shortcut only applies to Parquet/Arrow")
+        self._head[:] = head[:8]
+        self._tail[:] = tail[-8:]
+        self._check_final_head_tail()
+        return self.role
+
+    def finish(self) -> str:
+        if self._seen != self.size:
+            raise SafetyError(f"{self.path}: size mismatch ({self._seen} != {self.size})")
+        self._check_final_head_tail()
+        if self.kind == "text":
+            try:
+                assert self._decoder is not None
+                self._decoder.decode(b"", final=True)
+            except UnicodeDecodeError as exc:
+                raise SafetyError(f"{self.path}: truncated or invalid UTF-8: {exc}") from exc
+        return self.role
+
+
+def _validate_dataset_fileobj(rel_path: str, f: Any, size: int) -> str:
+    checker = DatasetFileChecker(rel_path, size)
+    if checker.kind in ("parquet", "arrow") and size > DATASET_READ_CHUNK_BYTES:
+        seekable = getattr(f, "seekable", None)
+        can_seek = bool(seekable()) if callable(seekable) else hasattr(f, "seek")
+        if can_seek:
+            head = f.read(8)
+            if len(head) != 8:
+                raise SafetyError(f"{rel_path}: short read of header")
+            try:
+                f.seek(size - 8)
+            except (AttributeError, OSError):
+                checker.feed(head)
+            else:
+                tail = f.read(9)
+                if len(tail) != 8:
+                    raise SafetyError(f"{rel_path}: size mismatch while reading tail")
+                return checker.check_head_tail(head, tail)
+    while True:
+        chunk = f.read(DATASET_READ_CHUNK_BYTES)
+        if not chunk:
+            break
+        checker.feed(chunk)
+    return checker.finish()
+
+
+def validate_open_fd(rel_path: str, fd: int, *, asset_type: str = "model") -> str:
     """Validate an already-opened regular file descriptor strictly via fstat (reused by publish and adopt-cache)."""
-    classify_file_role(rel_path)
+    if asset_type == "dataset":
+        classify_dataset_file_role(rel_path)
+    else:
+        classify_file_role(rel_path)
     st = os.fstat(fd)
     if not stat.S_ISREG(st.st_mode):
         raise SafetyError(f"not a regular file: {rel_path}")
@@ -952,7 +1164,9 @@ def validate_open_fd(rel_path: str, fd: int) -> str:
         os.lseek(dup_fd, 0, os.SEEK_SET)
         with os.fdopen(dup_fd, "rb") as f:
             dup_fd = -1
-            if suffix == ".safetensors":
+            if asset_type == "dataset":
+                return _validate_dataset_fileobj(rel_path, f, size)
+            if suffix in SAFETENSORS_EXTENSIONS:
                 h8 = f.read(8)
                 data = h8 + f.read(safetensors_header_needed_bytes(h8) - len(h8))
             elif suffix == ".gguf":
@@ -980,24 +1194,30 @@ def validate_open_fd(rel_path: str, fd: int) -> str:
     return _validate_by_kind(rel_path, data, size, stream_prefix=False)
 
 
-def validate_open_file(rel_path: str, resolved: Path) -> str:
+def validate_open_file(rel_path: str, resolved: Path, *, asset_type: str = "model") -> str:
     """Validate an already-resolved regular file strictly read-only with O_NOFOLLOW + fstat (#38/#46)."""
-    classify_file_role(rel_path)
+    if asset_type == "dataset":
+        classify_dataset_file_role(rel_path)
+    else:
+        classify_file_role(rel_path)
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(resolved, flags)
     except OSError as exc:
         raise SafetyError(f"symlink or unreadable file rejected: {rel_path} ({exc})") from exc
     try:
-        return validate_open_fd(rel_path, fd)
+        return validate_open_fd(rel_path, fd, asset_type=asset_type)
     finally:
         os.close(fd)
 
 
-def validate_file_on_disk(root: Path, rel_path: str) -> str:
+def validate_file_on_disk(root: Path, rel_path: str, *, asset_type: str = "model") -> str:
     # G10: classify and refuse disallowed filenames BEFORE opening or reading any bytes.
-    classify_file_role(rel_path)
-    return validate_open_file(rel_path, validate_local_file(root, rel_path))
+    if asset_type == "dataset":
+        classify_dataset_file_role(rel_path)
+    else:
+        classify_file_role(rel_path)
+    return validate_open_file(rel_path, validate_local_file(root, rel_path), asset_type=asset_type)
 
 
 def check_ip_allowed(

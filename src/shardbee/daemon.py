@@ -42,6 +42,7 @@ from shardbee.constants import (
     ShardBeePaths,
     get_paths,
 )
+from shardbee.dataset_policy import release_eligible
 from shardbee.engine import (
     LibtorrentEngine,
     SessionConfig,
@@ -58,8 +59,10 @@ from shardbee.index import Index
 from shardbee.manifest import (
     ManifestError,
     PinConflictError,
+    classify_manifest_path,
     is_external,
     jcs_bytes,
+    manifest_asset_type,
     primary_torrent_entry,
     verify_manifest_event,
     verify_torrent_against_manifest,
@@ -192,6 +195,7 @@ class DaemonConfig:
     max_temp_read_sessions: int = 4
     ui_enabled: bool = True
     enable_dht: bool = False
+    trusted_crawlers: frozenset[str] = frozenset()
 
 
 class Daemon:
@@ -848,7 +852,7 @@ class Daemon:
                 yield self._read_source_tuple(self.engine, key, meta, entry, t_path, False)
                 return
 
-            safety.classify_file_role(rel_path)
+            classify_manifest_path(body, rel_path)
             mf = next((f for f in body.get("files") or [] if f["path"] == rel_path), None)
             if mf is None:
                 raise FileNotFoundError(f"file not in manifest: {rel_path}")
@@ -952,7 +956,7 @@ class Daemon:
             try:
                 src_blob = resolve_view_link(old_view, meta.name, tor_rel, rel, repo_root=repo_r)
                 assert src_blob is not None
-                safety.validate_open_file(rel, src_blob)
+                safety.validate_open_file(rel, src_blob, asset_type=manifest_asset_type(body))
             except (ValueError, safety.SafetyError, FileNotFoundError) as exc:
                 raise SnapshotIntegrityError(str(exc), failed_path=rel) from exc
             dst = stage_root / meta.name / tor_rel
@@ -2150,6 +2154,11 @@ class Daemon:
                 )
                 if found is None or meta is None:
                     return _deny("verified manifest metadata missing for release")
+                ok_elig, elig_reason = release_eligible(
+                    found[1], found[0].pubkey, trusted_crawlers=self.config.trusted_crawlers
+                )
+                if not ok_elig:
+                    return _deny(elig_reason)
                 from shardbee.bounty.proof import ProofError, verify_full_safe_coverage
 
                 body, fmap, save_p = (

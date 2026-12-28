@@ -8,7 +8,7 @@ from __future__ import annotations
 from typing import Any
 
 from shardbee.constants import DEFAULT_CRAWLER_NPUB, DEFAULT_NOSTR_RELAYS
-from shardbee.nip05 import parse_root_claim
+from shardbee.nip05 import parse_badge_claim, split_badge_claim
 from shardbee.nostr.keys import decode_nip19
 
 OFFICIAL_DOMAIN = "shardbee.com"
@@ -76,14 +76,19 @@ def is_official_pubkey(pubkey_hex: str) -> bool:
     return pubkey_hex.lower() in _ROLE_BY_HEX
 
 
+def official_pubkeys() -> frozenset[str]:
+    """Return the current set of official ShardBee pubkeys."""
+    return frozenset(_ROLE_BY_HEX)
+
+
 def publisher_identity(
     pubkey_hex: str, *, featured: bool = False, verified_domain: str | None = None
 ) -> dict[str, Any]:
     """Return the structured identity descriptor for *pubkey_hex*.
 
     Reads ``_ROLE_BY_HEX`` at call time so tests can monkeypatch official keys.
-    Official keys always take priority over ``verified_domain``. Valid root-domain
-    claims produce status ``"nip05"`` with a note bounded to at most 240 characters.
+    Official keys always take priority over ``verified_domain``. Valid root or named
+    NIP-05 claims produce status ``"nip05"`` with a note bounded to at most 240 characters.
     """
     role = _ROLE_BY_HEX.get(pubkey_hex.lower()) if isinstance(pubkey_hex, str) else None
     if role is not None and role in _OFFICIAL_NOTES:
@@ -96,18 +101,32 @@ def publisher_identity(
             "note": note,
         }
     if isinstance(verified_domain, str) and verified_domain:
-        dom = parse_root_claim(f"_@{verified_domain}")
-        if dom is not None:
+        claim = parse_badge_claim(verified_domain)
+        if claim is not None:
+            name, dom = split_badge_claim(claim)
+            if name == "_":
+                note = (
+                    f"{dom} confirms this publisher ID belongs to it. "
+                    "That doesn't tell you whether the models are safe or good."
+                    + (_FEATURED_SUFFIX if featured else "")
+                )
+                return {
+                    "status": "nip05",
+                    "label": dom,
+                    "domain": dom,
+                    "nip05": f"_@{dom}",
+                    "note": note,
+                }
             note = (
-                f"{dom} confirms this publisher ID belongs to it. "
+                f"{dom} lists this publisher ID as {name}. "
                 "That doesn't tell you whether the models are safe or good."
                 + (_FEATURED_SUFFIX if featured else "")
             )
             return {
                 "status": "nip05",
-                "label": dom,
-                "domain": dom,
-                "nip05": f"_@{dom}",
+                "label": claim,
+                "domain": None,
+                "nip05": claim,
                 "note": note,
             }
     note = _INDEPENDENT_NOTE + (_FEATURED_SUFFIX if featured else "")

@@ -16,6 +16,7 @@ from typing import Any
 
 from shardbee.bounty.donate_recipe import parse_public_verifiers_spec
 from shardbee.constants import get_paths
+from shardbee.curator import add_trusted_crawler_arg, parse_trusted_crawlers
 from shardbee.donations.common import (
     DEFAULT_CHAIN_CONFIRMATIONS,
     DEFAULT_PUBLISH_PACE_S,
@@ -131,6 +132,7 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Skip slot reconciliation in --once mode",
     )
+    add_trusted_crawler_arg(pp)
 
     pv = sub.add_parser(
         "verify",
@@ -193,6 +195,7 @@ def _build_parser() -> argparse.ArgumentParser:
     pv.add_argument(
         "--once", action="store_true", help="Run one verification + flush pass and exit"
     )
+    add_trusted_crawler_arg(pv)
     return ap
 
 
@@ -249,6 +252,7 @@ def _cmd_publish(args: argparse.Namespace) -> int:
         publish_pace_s=args.publish_pace,
         require_bt_outgoing=not bool(args.allow_unbound_bt),
         allow_loopback=bool(args.allow_loopback),
+        trusted_crawlers=parse_trusted_crawlers(getattr(args, "trusted_crawler", None)),
     )
 
     async def _run() -> dict[str, Any] | None:
@@ -313,6 +317,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         min_budget_usd=Decimal(str(args.min_budget)),
         require_bt_outgoing=not bool(args.allow_unbound_bt),
         allow_loopback=bool(args.allow_loopback),
+        trusted_crawlers=parse_trusted_crawlers(getattr(args, "trusted_crawler", None)),
     )
 
     async def _run() -> dict[str, Any] | None:

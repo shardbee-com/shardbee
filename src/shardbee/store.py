@@ -9,7 +9,7 @@ import re
 import sqlite3
 import threading
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -36,13 +36,15 @@ from shardbee.evm import (
     normalize_evm_address,
     normalize_signature_hex,
 )
-from shardbee.licenses import scrub_license_for_index
+from shardbee.licenses import is_open_dataset_license, scrub_license_for_index
 from shardbee.manifest import (
     PinConflictError,
     jcs_bytes,
+    manifest_asset_type,
     manifest_release_kind,
     primary_torrent_entry,
 )
+from shardbee.nip05 import DISPOSABLE_BADGE_DOMAINS
 from shardbee.nostr.event import Event
 from shardbee.weight_variants import smallest_variant
 
@@ -120,6 +122,12 @@ CREATE TABLE IF NOT EXISTS bounty_enrolments (
 CREATE TABLE IF NOT EXISTS bounty_manifests (
     manifest_digest TEXT PRIMARY KEY, btmh TEXT NOT NULL,
     event_json TEXT NOT NULL, manifest_json TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS bounty_verified_files (
+    btmh TEXT NOT NULL, manifest_digest TEXT NOT NULL, rel_path TEXT NOT NULL,
+    sha256 TEXT NOT NULL, resolved_path TEXT NOT NULL,
+    st_dev TEXT NOT NULL, st_ino TEXT NOT NULL,
+    size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL, ctime_ns INTEGER NOT NULL,
+    PRIMARY KEY (btmh, manifest_digest, rel_path));
 CREATE TABLE IF NOT EXISTS escrow_vouchers (
     chain_id INTEGER NOT NULL,
     contract TEXT NOT NULL,
@@ -136,6 +144,8 @@ CREATE TABLE IF NOT EXISTS escrow_vouchers (
     PRIMARY KEY (chain_id, contract, bounty_id_bytes32, seeder, verifier, cumulative));
 CREATE INDEX IF NOT EXISTS idx_escrow_vouchers_lookup
     ON escrow_vouchers(chain_id, contract, bounty_id_bytes32, seeder);
+CREATE INDEX IF NOT EXISTS idx_escrow_vouchers_seeder
+    ON escrow_vouchers(seeder, bounty_id);
 CREATE TABLE IF NOT EXISTS catalog_meta (
     key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS bounty_coverage (
@@ -297,7 +307,44 @@ _MANIFEST_EXTRA_COLS: tuple[tuple[str, str], ...] = (
     ("has_inline_torrent", "INTEGER NOT NULL DEFAULT 0"),
     ("min_variant_bytes", "INTEGER"),
     ("variant_count", "INTEGER NOT NULL DEFAULT -1"),
+    ("asset_type", "TEXT NOT NULL DEFAULT 'model'"),
+    ("visible", "INTEGER NOT NULL DEFAULT 1"),
+    ("license_open", "INTEGER NOT NULL DEFAULT 0"),
+    ("dataset_format", "TEXT NOT NULL DEFAULT ''"),
+    ("dataset_rows", "TEXT NOT NULL DEFAULT ''"),
 )
+
+_DATASET_FORMAT_BY_EXT: dict[str, str] = {
+    ".parquet": "parquet",
+    ".arrow": "arrow",
+    ".ipc": "arrow",
+    ".feather": "arrow",
+    ".jsonl": "json",
+    ".ndjson": "json",
+    ".json": "json",
+    ".csv": "csv",
+    ".tsv": "csv",
+    ".txt": "text",
+}
+
+
+def _compute_dataset_format(files: list[Any]) -> str:
+    by_fmt: dict[str, int] = {}
+    total = 0
+    for f in files:
+        if not isinstance(f, dict) or f.get("role") != "data":
+            continue
+        p, sz = f.get("path"), f.get("size")
+        if not isinstance(p, str) or isinstance(sz, bool) or not isinstance(sz, int) or sz <= 0:
+            continue
+        fmt = _DATASET_FORMAT_BY_EXT.get(Path(p.lower()).suffix, "mixed")
+        by_fmt[fmt] = by_fmt.get(fmt, 0) + sz
+        total += sz
+    if total <= 0:
+        return ""
+    best_fmt, best_bytes = max(by_fmt.items(), key=lambda kv: kv[1])
+    return best_fmt if best_bytes * 10 >= total * 9 else "mixed"
+
 
 MAX_STORED_MANIFEST_TRACKERS = 64
 MAX_SCRAPE_TRACKERS_PER_SWARM = 32
@@ -355,6 +402,14 @@ def _extract_manifest_columns(body: dict[str, Any]) -> dict[str, Any]:
     torrent_sha = raw_tsha if isinstance(raw_tsha, str) and len(raw_tsha) == 64 else ""
     has_inline_torrent = 1 if (not is_ext_v1 and isinstance(tf.get("inline_b64"), str)) else 0
     min_variant_bytes, variant_count = smallest_variant(files)
+    asset_type = manifest_asset_type(body)
+    is_ds = asset_type == "dataset"
+    visible = 0 if is_ds else 1
+    license_open = 1 if (is_ds and is_open_dataset_license(body.get("license"))) else 0
+    dataset_format = _compute_dataset_format(files) if is_ds else ""
+    ds_meta = body.get("dataset") if (is_ds and isinstance(body.get("dataset"), dict)) else {}
+    raw_rows = ds_meta.get("size_category")
+    dataset_rows = raw_rows if (is_ds and isinstance(raw_rows, str)) else ""
     try:
         digest = hashlib.sha256(jcs_bytes(body)).hexdigest()
     except (ValueError, TypeError):
@@ -374,6 +429,11 @@ def _extract_manifest_columns(body: dict[str, Any]) -> dict[str, Any]:
         "has_inline_torrent": has_inline_torrent,
         "min_variant_bytes": min_variant_bytes,
         "variant_count": variant_count,
+        "asset_type": asset_type,
+        "visible": visible,
+        "license_open": license_open,
+        "dataset_format": dataset_format,
+        "dataset_rows": dataset_rows,
     }
 
 
@@ -476,6 +536,10 @@ class Store:
                         mc["has_inline_torrent"],
                         mc["min_variant_bytes"],
                         mc["variant_count"],
+                        mc["asset_type"],
+                        mc["license_open"],
+                        mc["dataset_format"],
+                        mc["dataset_rows"],
                         int(row["rowid"]),
                     )
                 )
@@ -484,7 +548,8 @@ class Store:
                     "UPDATE manifests SET "
                     "manifest_digest=?, role=?, profile=?, release_kind=?, total_bytes=?, "
                     "file_count=?, summary=?, trackers_json=?, ext_source=?, ext_source_url=?, "
-                    "torrent_sha=?, has_inline_torrent=?, min_variant_bytes=?, variant_count=? "
+                    "torrent_sha=?, has_inline_torrent=?, min_variant_bytes=?, variant_count=?, "
+                    "asset_type=?, license_open=?, dataset_format=?, dataset_rows=? "
                     "WHERE rowid=?",
                     updates,
                 )
@@ -552,6 +617,12 @@ class Store:
             self._conn.execute(
                 "DELETE FROM bounty_coverage WHERE bounty_id IN ("
                 f"SELECT DISTINCT bounty_id FROM bounty_events WHERE pubkey IN ({ph})"
+                ")",
+                pks,
+            )
+            self._conn.execute(
+                "DELETE FROM escrow_vouchers WHERE bounty_id IN ("
+                f"SELECT DISTINCT bounty_id FROM bounty_events WHERE kind=33005 AND pubkey IN ({ph})"
                 ")",
                 pks,
             )
@@ -769,8 +840,9 @@ class Store:
                 "license, verified, event_json, manifest_json, "
                 "manifest_digest, role, profile, release_kind, total_bytes, file_count, "
                 "summary, trackers_json, ext_source, ext_source_url, torrent_sha, has_inline_torrent, "
-                "min_variant_bytes, variant_count) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "min_variant_bytes, variant_count, "
+                "asset_type, visible, license_open, dataset_format, dataset_rows) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     ev.pubkey,
                     repo,
@@ -799,6 +871,11 @@ class Store:
                     mc["has_inline_torrent"],
                     mc["min_variant_bytes"],
                     mc["variant_count"],
+                    mc["asset_type"],
+                    mc["visible"],
+                    mc["license_open"],
+                    mc["dataset_format"],
+                    mc["dataset_rows"],
                 ),
             )
             old_blob_sha = ""
@@ -957,15 +1034,70 @@ class Store:
             is not None
         )
 
-    def list_manifests_by_hf_or_repo(self) -> list[tuple[Event, dict[str, Any]]]:
+    def list_manifests_by_hf_or_repo(
+        self, *, asset_type: str | None = "model"
+    ) -> list[tuple[Event, dict[str, Any]]]:
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT event_json, manifest_json FROM manifests ORDER BY created_at DESC"
-            ).fetchall()
+            if asset_type is None:
+                rows = self._conn.execute(
+                    "SELECT event_json, manifest_json FROM manifests ORDER BY created_at DESC"
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT event_json, manifest_json FROM manifests WHERE asset_type=? ORDER BY created_at DESC",
+                    (asset_type,),
+                ).fetchall()
         return [
             (Event.from_dict(json.loads(r["event_json"])), json.loads(r["manifest_json"]))
             for r in rows
         ]
+
+    def list_dataset_manifests_for_visibility(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT pubkey, repo, revision, btih, manifest_digest, license_open, visible "
+                "FROM manifests WHERE asset_type='dataset'"
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def set_dataset_manifest_visibility(self, updates: Iterable[tuple[int, str, str, str]]) -> int:
+        batch = [(int(v), pk, rp, rev) for v, pk, rp, rev in updates]
+        if not batch:
+            return 0
+        with self._lock, self._conn:
+            cur = self._conn.executemany(
+                "UPDATE manifests SET visible=? "
+                "WHERE pubkey=? AND repo=? AND revision=? AND asset_type='dataset'",
+                batch,
+            )
+            return int(cur.rowcount or 0)
+
+    def get_torrent_sha_asset_types(self, sha256_hex: str) -> set[str]:
+        return self._col(
+            "SELECT DISTINCT asset_type FROM manifests WHERE lower(torrent_sha) = lower(?)",
+            (sha256_hex,),
+        )
+
+    def get_manifests_by_torrent_sha(self, sha256_hex: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT pubkey, repo, revision, event_id, btih, btmh, role, "
+                "verified, asset_type, visible, license_open, torrent_sha, has_inline_torrent, "
+                "manifest_json FROM manifests WHERE lower(torrent_sha) = lower(?)",
+                (sha256_hex,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def dataset_only_btmhs(self) -> frozenset[str]:
+        return frozenset(
+            self._col(
+                "SELECT DISTINCT lower(btmh) FROM manifests "
+                "WHERE asset_type='dataset' AND length(btmh)=64 "
+                "AND lower(btmh) NOT IN ("
+                "SELECT lower(btmh) FROM manifests WHERE asset_type='model' AND length(btmh)=64"
+                ")"
+            )
+        )
 
     def mark_file_verified(
         self, pubkey: str, repo: str, revision: str, rel_path: str, sha256: str, btmh: str
@@ -1283,7 +1415,7 @@ class Store:
         r = self._one(
             "SELECT m.pubkey, m.repo, m.revision, m.btmh, m.hf_repo FROM manifests m "
             "INNER JOIN trusted_bridges tb ON tb.pubkey = m.pubkey "
-            "WHERE lower(m.hf_repo) = lower(?) "
+            "WHERE m.asset_type = 'model' AND lower(m.hf_repo) = lower(?) "
             "ORDER BY (m.hf_repo = ?) DESC, m.created_at DESC LIMIT 1",
             (hf_repo, hf_repo),
         )
@@ -1310,7 +1442,12 @@ class Store:
         )
         with self._lock:
             rows = self._conn.execute(
-                "SELECT pubkey, repo, revision, btih, btmh, hf_repo, license, created_at FROM manifests WHERE lower(repo) LIKE ? ESCAPE '\\' OR lower(COALESCE(hf_repo, '')) LIKE ? ESCAPE '\\' OR lower(license) LIKE ? ESCAPE '\\' ORDER BY created_at DESC",
+                "SELECT pubkey, repo, revision, btih, btmh, hf_repo, license, created_at "
+                "FROM manifests "
+                "WHERE asset_type = 'model' AND ("
+                "lower(repo) LIKE ? ESCAPE '\\' OR lower(COALESCE(hf_repo, '')) LIKE ? ESCAPE '\\' "
+                "OR lower(license) LIKE ? ESCAPE '\\'"
+                ") ORDER BY created_at DESC",
                 (like, like, like),
             ).fetchall()
         return [dict(r) for r in rows]
@@ -1323,10 +1460,11 @@ class Store:
             rows = self._conn.execute(
                 "SELECT pubkey, repo, revision, btih, btmh, hf_repo, license, verified, created_at, manifest_json "
                 "FROM manifests "
-                "WHERE lower(repo) LIKE ? ESCAPE '\\' "
+                "WHERE asset_type = 'model' AND ("
+                "lower(repo) LIKE ? ESCAPE '\\' "
                 "OR lower(COALESCE(hf_repo, '')) LIKE ? ESCAPE '\\' "
-                "OR lower(license) LIKE ? ESCAPE '\\' "
-                "ORDER BY created_at DESC",
+                "OR lower(license) LIKE ? ESCAPE '\\'"
+                ") ORDER BY created_at DESC",
                 (like, like, like),
             ).fetchall()
         return [dict(r) for r in rows]
@@ -1416,6 +1554,60 @@ class Store:
         ) is None:
             return None
         return Event.from_dict(json.loads(r["event_json"])), json.loads(r["manifest_json"])
+
+    def get_bounty_verified_files(
+        self, btmh: str, manifest_digest: str
+    ) -> dict[str, tuple[str, tuple[str, int, int, int, int, int]]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT rel_path, sha256, resolved_path, st_dev, st_ino, size, mtime_ns, ctime_ns "
+                "FROM bounty_verified_files WHERE btmh=? AND manifest_digest=?",
+                (btmh, manifest_digest),
+            ).fetchall()
+        return {
+            str(r["rel_path"]): (
+                str(r["sha256"]),
+                (
+                    str(r["resolved_path"]),
+                    int(r["st_dev"]),
+                    int(r["st_ino"]),
+                    int(r["size"]),
+                    int(r["mtime_ns"]),
+                    int(r["ctime_ns"]),
+                ),
+            )
+            for r in rows
+        }
+
+    def replace_bounty_verified_files(
+        self,
+        btmh: str,
+        manifest_digest: str,
+        rows: Mapping[str, tuple[str, tuple[str, int, int, int, int, int]]],
+    ) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "DELETE FROM bounty_verified_files WHERE btmh=? AND manifest_digest=?",
+                (btmh, manifest_digest),
+            )
+            self._conn.executemany(
+                "INSERT INTO bounty_verified_files VALUES(?,?,?,?,?,?,?,?,?,?)",
+                [
+                    (
+                        btmh,
+                        manifest_digest,
+                        rel_path,
+                        sha256,
+                        sig[0],
+                        str(sig[1]),
+                        str(sig[2]),
+                        int(sig[3]),
+                        int(sig[4]),
+                        int(sig[5]),
+                    )
+                    for rel_path, (sha256, sig) in rows.items()
+                ],
+            )
 
     def upsert_bounty_enrolment(
         self, bounty_id: str, btmh: str, pubkey: str, end_at: int, prev_pinned: bool
@@ -1584,6 +1776,96 @@ class Store:
         rows.sort(key=lambda r: (-int(r["cumulative"]), int(r["verifier"], 16)))
         return rows
 
+    def list_escrow_vouchers_by_seeder(self, seeder: str) -> list[dict[str, Any]]:
+        norm_seeder = normalize_evm_address(seeder, require_checksum_if_mixed=False)
+        with self._lock:
+            rows = [
+                dict(r)
+                for r in self._conn.execute(
+                    "SELECT * FROM escrow_vouchers WHERE seeder=?", (norm_seeder,)
+                ).fetchall()
+            ]
+        rows.sort(
+            key=lambda r: (str(r["bounty_id"]), -int(r["cumulative"]), int(r["verifier"], 16))
+        )
+        return rows
+
+    def count_escrow_vouchers(
+        self,
+        *,
+        chain_id: int | None = None,
+        contract: str | None = None,
+        bounty_id_bytes32: str | None = None,
+    ) -> int:
+        if chain_id is None and contract is None and bounty_id_bytes32 is None:
+            r = self._one("SELECT COUNT(*) AS n FROM escrow_vouchers")
+            return int(r["n"]) if r is not None else 0
+        if chain_id is None or contract is None or bounty_id_bytes32 is None:
+            raise ValueError("chain_id, contract, and bounty_id_bytes32 must be given together")
+        r = self._one(
+            "SELECT COUNT(*) AS n FROM escrow_vouchers "
+            "WHERE chain_id=? AND contract=? AND bounty_id_bytes32=?",
+            (
+                int(chain_id),
+                normalize_evm_address(contract, require_checksum_if_mixed=False),
+                normalize_bytes32(bounty_id_bytes32),
+            ),
+        )
+        return int(r["n"]) if r is not None else 0
+
+    def delete_escrow_vouchers_below(
+        self,
+        *,
+        chain_id: int,
+        contract: str,
+        bounty_id_bytes32: str,
+        seeder: str,
+        cumulative: int | str,
+    ) -> int:
+        norm_contract = normalize_evm_address(contract, require_checksum_if_mixed=False)
+        norm_bid32 = normalize_bytes32(bounty_id_bytes32)
+        norm_seeder = normalize_evm_address(seeder, require_checksum_if_mixed=False)
+        target, deleted = int(cumulative), 0
+        with self._lock, self._conn:
+            rows = self._conn.execute(
+                "SELECT DISTINCT cumulative FROM escrow_vouchers "
+                "WHERE chain_id=? AND contract=? AND bounty_id_bytes32=? AND seeder=?",
+                (int(chain_id), norm_contract, norm_bid32, norm_seeder),
+            ).fetchall()
+            to_del = [str(r["cumulative"]) for r in rows if int(r["cumulative"]) < target]
+            for i in range(0, len(to_del), 500):
+                chunk = to_del[i : i + 500]
+                ph = ",".join("?" for _ in chunk)
+                cur = self._conn.execute(
+                    "DELETE FROM escrow_vouchers WHERE chain_id=? AND contract=? "
+                    f"AND bounty_id_bytes32=? AND seeder=? AND cumulative IN ({ph})",
+                    (int(chain_id), norm_contract, norm_bid32, norm_seeder, *chunk),
+                )
+                deleted += int(cur.rowcount or 0)
+        return deleted
+
+    def list_escrow_voucher_bounty_ids(self) -> list[str]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT DISTINCT bounty_id FROM escrow_vouchers WHERE bounty_id != ''"
+            ).fetchall()
+        return [str(r["bounty_id"]) for r in rows]
+
+    def delete_escrow_vouchers_for_bounties(self, bounty_ids: Iterable[str]) -> int:
+        bids = sorted({b for b in bounty_ids if isinstance(b, str) and b})
+        if not bids:
+            return 0
+        deleted = 0
+        with self._lock, self._conn:
+            for i in range(0, len(bids), 500):
+                chunk = bids[i : i + 500]
+                cur = self._conn.execute(
+                    f"DELETE FROM escrow_vouchers WHERE bounty_id IN ({','.join('?' for _ in chunk)})",
+                    tuple(chunk),
+                )
+                deleted += int(cur.rowcount or 0)
+        return deleted
+
     # --- Public catalog metadata, storage cap checks & bounded read-only SQL helpers (M6) ---
 
     def get_catalog_meta(self, key: str) -> str | None:
@@ -1669,12 +1951,20 @@ class Store:
             params.extend(cids)
         return " AND " + " AND ".join(clauses), params
 
-    def count_bounty_offers(self, *, escrow_only: bool = False, allow_loopback: bool = True) -> int:
+    def count_bounty_offers(
+        self,
+        *,
+        escrow_only: bool = False,
+        allow_loopback: bool = True,
+        exclude_offer_event_ids: frozenset[str] | None = None,
+    ) -> int:
         extra_sql, params = self._escrow_offer_sql_filter(
             escrow_only=escrow_only, allow_loopback=allow_loopback
         )
+        ex_sql, ex_params = self._exclude_offer_ids_sql(exclude_offer_event_ids)
         r = self._one(
-            f"SELECT COUNT(*) AS n FROM bounty_events WHERE kind=33005{extra_sql}", params
+            f"SELECT COUNT(*) AS n FROM bounty_events WHERE kind=33005{extra_sql}{ex_sql}",
+            (*params, *ex_params),
         )
         return int(r["n"]) if r is not None else 0
 
@@ -1783,6 +2073,7 @@ class Store:
                 (victim_bid, victim_pk),
             )
             self._conn.execute("DELETE FROM bounty_coverage WHERE bounty_id=?", (victim_bid,))
+            self._conn.execute("DELETE FROM escrow_vouchers WHERE bounty_id=?", (victim_bid,))
             cur = self._conn.execute(
                 "DELETE FROM bounty_events WHERE bounty_id=? AND pubkey=?",
                 (victim_bid, victim_pk),
@@ -1893,19 +2184,25 @@ class Store:
         return False
 
     def catalog_count_active_bounty_offers(
-        self, now: int, *, escrow_only: bool = False, allow_loopback: bool = True
+        self,
+        now: int,
+        *,
+        escrow_only: bool = False,
+        allow_loopback: bool = True,
+        exclude_offer_event_ids: frozenset[str] | None = None,
     ) -> int:
         """Lightweight SQL count of currently live Kind 33005 offers (zero child scans, zero Schnorr)."""
         extra_sql, extra_params = self._escrow_offer_sql_filter(
             escrow_only=escrow_only, allow_loopback=allow_loopback
         )
+        ex_sql, ex_params = self._exclude_offer_ids_sql(exclude_offer_event_ids)
         r = self._one(
             "SELECT COUNT(*) AS n FROM bounty_events "
             "WHERE kind=33005 "
             "AND json_extract(json_extract(event_json, '$.content'), '$.status') = 'active' "
             "AND CAST(json_extract(json_extract(event_json, '$.content'), '$.start_at') AS INTEGER) <= ? "
-            f"AND CAST(json_extract(json_extract(event_json, '$.content'), '$.end_at') AS INTEGER) > ?{extra_sql}",
-            (int(now), int(now), *extra_params),
+            f"AND CAST(json_extract(json_extract(event_json, '$.content'), '$.end_at') AS INTEGER) > ?{extra_sql}{ex_sql}",
+            (int(now), int(now), *extra_params, *ex_params),
         )
         return int(r["n"]) if r is not None else 0
 
@@ -2006,32 +2303,108 @@ class Store:
             int(bc[1]),
         )
 
+    @staticmethod
+    def _exclude_offer_ids_sql(
+        exclude_offer_event_ids: frozenset[str] | None,
+    ) -> tuple[str, list[Any]]:
+        if not exclude_offer_event_ids:
+            return "", []
+        return (
+            " AND event_id NOT IN (SELECT value FROM json_each(?))",
+            [json.dumps(sorted(exclude_offer_event_ids), separators=(",", ":"))],
+        )
+
+    @staticmethod
+    def _discovery_visible_sql(
+        small_release_max_bytes: int | None, *, alias: str = ""
+    ) -> tuple[str, list[Any]]:
+        if small_release_max_bytes is None:
+            return "", []
+        p = f"{alias}." if alias else ""
+        return (
+            (
+                f"({p}total_bytes IS NULL "
+                f"OR ({p}release_kind = 'ext_btv1' AND COALESCE({p}file_count, 0) = 0) "
+                f"OR {p}total_bytes > ?)"
+            ),
+            [int(small_release_max_bytes)],
+        )
+
     def catalog_stats_counts(
-        self, *, escrow_only: bool = False, allow_loopback: bool = True
+        self,
+        *,
+        escrow_only: bool = False,
+        allow_loopback: bool = True,
+        exclude_offer_event_ids: frozenset[str] | None = None,
+        small_release_max_bytes: int | None = None,
     ) -> dict[str, int]:
         extra_sql, extra_params = self._escrow_offer_sql_filter(
             escrow_only=escrow_only, allow_loopback=allow_loopback
         )
+        excl_sql, excl_params = self._exclude_offer_ids_sql(exclude_offer_event_ids)
+        vis_sql, vis_params = self._discovery_visible_sql(small_release_max_bytes)
         with self._lock:
-            models_n = int(
+            if vis_sql:
+                vis_cte = (
+                    "WITH ranked AS ("
+                    "SELECT m.pubkey, m.repo, m.total_bytes, m.file_count, m.release_kind, "
+                    "COUNT(*) OVER (PARTITION BY m.pubkey, m.repo) AS rev_count, "
+                    "MAX(m.verified) OVER (PARTITION BY m.pubkey, m.repo) AS any_verified, "
+                    "ROW_NUMBER() OVER (PARTITION BY m.pubkey, m.repo "
+                    "ORDER BY CASE WHEN json_extract(r.refs_json, '$.main') = m.revision THEN 0 ELSE 1 END, "
+                    "m.created_at DESC, m.event_id ASC) AS rn "
+                    "FROM manifests m "
+                    "LEFT JOIN refs r ON r.pubkey = m.pubkey AND r.repo = m.repo "
+                    "WHERE m.asset_type = 'model' AND m.visible = 1"
+                    "), visible AS ("
+                    f"SELECT pubkey, repo, rev_count, any_verified FROM ranked WHERE rn = 1 AND {vis_sql}"
+                    ") "
+                )
+                row = self._conn.execute(
+                    vis_cte + "SELECT COUNT(*), COALESCE(SUM(rev_count), 0), "
+                    "COALESCE(SUM(CASE WHEN any_verified > 0 THEN 1 ELSE 0 END), 0) FROM visible",
+                    tuple(vis_params),
+                ).fetchone()
+                models_n, manifests_n, verified_models_n = int(row[0]), int(row[1]), int(row[2])
+                publishers_n = int(
+                    self._conn.execute(
+                        vis_cte + "SELECT COUNT(*) FROM ("
+                        "SELECT pubkey FROM visible "
+                        "UNION "
+                        f"SELECT pubkey FROM bounty_events WHERE kind=33005{extra_sql}{excl_sql}"
+                        ")",
+                        (*vis_params, *extra_params, *excl_params),
+                    ).fetchone()[0]
+                )
+            else:
+                models_n = int(
+                    self._conn.execute(
+                        "SELECT COUNT(*) FROM (SELECT DISTINCT pubkey, repo FROM manifests WHERE asset_type='model' AND visible=1)"
+                    ).fetchone()[0]
+                )
+                manifests_n = int(
+                    self._conn.execute(
+                        "SELECT COUNT(*) FROM manifests WHERE asset_type='model' AND visible=1"
+                    ).fetchone()[0]
+                )
+                verified_models_n = int(
+                    self._conn.execute(
+                        "SELECT COUNT(*) FROM (SELECT DISTINCT pubkey, repo FROM manifests WHERE asset_type='model' AND visible=1 AND verified=1)"
+                    ).fetchone()[0]
+                )
+                publishers_n = int(
+                    self._conn.execute(
+                        "SELECT COUNT(*) FROM ("
+                        "SELECT pubkey FROM manifests WHERE asset_type='model' AND visible=1 "
+                        "UNION "
+                        f"SELECT pubkey FROM bounty_events WHERE kind=33005{extra_sql}{excl_sql}"
+                        ")",
+                        (*extra_params, *excl_params),
+                    ).fetchone()[0]
+                )
+            datasets_n = int(
                 self._conn.execute(
-                    "SELECT COUNT(*) FROM (SELECT DISTINCT pubkey, repo FROM manifests)"
-                ).fetchone()[0]
-            )
-            manifests_n = int(self._conn.execute("SELECT COUNT(*) FROM manifests").fetchone()[0])
-            verified_models_n = int(
-                self._conn.execute(
-                    "SELECT COUNT(*) FROM (SELECT DISTINCT pubkey, repo FROM manifests WHERE verified=1)"
-                ).fetchone()[0]
-            )
-            publishers_n = int(
-                self._conn.execute(
-                    "SELECT COUNT(*) FROM ("
-                    "SELECT pubkey FROM manifests "
-                    "UNION "
-                    f"SELECT pubkey FROM bounty_events WHERE kind=33005{extra_sql}"
-                    ")",
-                    extra_params,
+                    "SELECT COUNT(*) FROM (SELECT DISTINCT pubkey, repo FROM manifests WHERE asset_type='dataset' AND visible=1)"
                 ).fetchone()[0]
             )
         return {
@@ -2039,6 +2412,7 @@ class Store:
             "manifests": manifests_n,
             "verified_models": verified_models_n,
             "publishers": publishers_n,
+            "datasets": datasets_n,
         }
 
     def catalog_overview_counts(
@@ -2047,10 +2421,13 @@ class Store:
         now: float | None = None,
         stale_after_s: float = 3600.0,
         next_stale_out: list[float] | None = None,
+        small_release_max_bytes: int | None = None,
     ) -> dict[str, int]:
         """Compute homepage overview aggregates over selected (rn=1) model revisions (D8)."""
         ts_now = time.time() if now is None else float(now)
         live_cutoff = ts_now - float(stale_after_s)
+        vis_sql, vis_params = self._discovery_visible_sql(small_release_max_bytes)
+        vis_and = f" AND {vis_sql}" if vis_sql else ""
         sql = (
             "WITH ranked AS ("
             "SELECT m.total_bytes, m.file_count, m.release_kind, m.verified, "
@@ -2062,12 +2439,13 @@ class Store:
             "m.created_at DESC, m.event_id ASC) AS rn "
             "FROM manifests m "
             "LEFT JOIN refs r ON r.pubkey = m.pubkey AND r.repo = m.repo "
-            "LEFT JOIN swarm_stats ss ON ss.btih = lower(m.btih)"
+            "LEFT JOIN swarm_stats ss ON ss.btih = lower(m.btih) "
+            "WHERE m.asset_type = 'model' AND m.visible = 1"
             ") SELECT total_bytes, file_count, release_kind, verified, is_live, ss_last_ok_at "
-            "FROM ranked WHERE rn = 1"
+            f"FROM ranked WHERE rn = 1{vis_and}"
         )
         with self._lock:
-            rows = self._conn.execute(sql, (live_cutoff,)).fetchall()
+            rows = self._conn.execute(sql, (live_cutoff, *vis_params)).fetchall()
         live_models = 0
         selected_verified_models = 0
         total_bytes = 0
@@ -2156,18 +2534,23 @@ class Store:
     def catalog_list_models(
         self,
         *,
+        asset_type: str = "model",
         q: str = "",
         role: str = "",
         origin: str = "",
         license_spdx: str = "",
+        dataset_format: str = "",
+        license_open: bool | None = None,
         pubkey: str = "",
         has_bounty: bool | None = None,
         verified: bool | None = None,
         live: bool | None = None,
         max_variant_bytes: int | None = None,
         max_total_bytes: int | None = None,
+        small_release_max_bytes: int | None = None,
         max_seeders: int | None = None,
         sort: str = "live_first",
+        download_totals: Mapping[str, int] | None = None,
         now: float | None = None,
         stale_after_s: float = 3600.0,
         featured_pubkeys: frozenset[str] | None = None,
@@ -2195,21 +2578,37 @@ class Store:
             trusted_external_pubkeys=trusted_external_pubkeys,
             official_registry_btihs=official_registry_btihs,
         )
+        use_dl = sort == "downloads" and download_totals is not None
+        dl_cte = (
+            "dl AS ("
+            "SELECT k.d_pk, k.d_repo, SUM(j.value) AS d_n "
+            "FROM (SELECT DISTINCT pubkey AS d_pk, repo AS d_repo, lower(btih) AS d_btih "
+            "FROM manifests WHERE asset_type = ? AND visible = 1) k "
+            "JOIN json_each(?) j ON j.key = k.d_btih "
+            "GROUP BY k.d_pk, k.d_repo"
+            "), "
+            if use_dl
+            else ""
+        )
+        dl_join = " LEFT JOIN dl ON d_pk = pubkey AND d_repo = repo" if use_dl else ""
         # D1: added_at is the earliest retained signed manifest per (pubkey, repo), capped at now.
         # Known limitation: re-signing the same (pubkey, repo, revision) replaces the stored row.
-        cte = (
-            "WITH ranked AS ("
+        ranked_cte = (
+            "ranked AS ("
             "SELECT m.pubkey, m.repo, m.revision, m.event_id, m.created_at, m.btih, m.btmh, "
             "m.hf_repo, m.hf_commit, m.license, m.verified, m.role, m.profile, m.release_kind, "
             "m.total_bytes, m.file_count, m.summary, m.trackers_json, "
             "m.ext_source, m.ext_source_url, m.torrent_sha, m.has_inline_torrent, "
             "m.min_variant_bytes, m.variant_count, "
+            "m.asset_type, m.visible, m.license_open, m.dataset_format, m.dataset_rows, "
             "r.refs_json, r.tags_json, "
             "ss.seeders AS ss_seeders, ss.leechers AS ss_leechers, ss.completed AS ss_completed, "
             "ss.checked_at AS ss_checked_at, ss.last_ok_at AS ss_last_ok_at, "
             "ss.trackers_ok AS ss_trackers_ok, ss.trackers_total AS ss_trackers_total, "
             "CASE WHEN ss.seeders > 0 AND ss.trackers_ok > 0 "
             "AND ss.last_ok_at IS NOT NULL AND ss.last_ok_at >= ? THEN 1 ELSE 0 END AS is_live, "
+            "CASE WHEN ss.seeders IS NOT NULL AND COALESCE(ss.trackers_ok, 0) > 0 AND ss.last_ok_at IS NOT NULL AND ss.last_ok_at >= ? "
+            "AND (ss.seeders > 0 OR COALESCE(ss.trackers_total, 0) <= 0 OR COALESCE(ss.trackers_ok, 0) >= ss.trackers_total) THEN 1 ELSE 0 END AS ds_seeders_known, "
             "COUNT(*) OVER (PARTITION BY m.pubkey, m.repo) AS rev_count, "
             "MAX(m.created_at) OVER (PARTITION BY m.pubkey, m.repo) AS latest_created_at, "
             "MIN(m.created_at) OVER (PARTITION BY m.pubkey, m.repo) AS raw_added_at, "
@@ -2218,21 +2617,40 @@ class Store:
             "m.created_at DESC, m.event_id ASC) AS rn "
             "FROM manifests m "
             "LEFT JOIN refs r ON r.pubkey = m.pubkey AND r.repo = m.repo "
-            "LEFT JOIN swarm_stats ss ON ss.btih = lower(m.btih)"
-            "), models AS ("
+            "LEFT JOIN swarm_stats ss ON ss.btih = lower(m.btih) "
+            "WHERE m.asset_type = ? AND m.visible = 1"
+            ")"
+        )
+        models_select = (
             f"SELECT *, CASE WHEN raw_added_at > ? THEN ? ELSE raw_added_at END AS added_at, "
             f"{origin_expr} AS origin "
-            "FROM ranked WHERE rn = 1)"
+        )
+        count_cte = f"WITH {ranked_cte}, models AS ({models_select}FROM ranked WHERE rn = 1)"
+        cte = (
+            f"WITH {dl_cte}{ranked_cte}, models AS ({models_select}FROM ranked{dl_join} WHERE rn = 1)"
+            if use_dl
+            else count_cte
         )
         clauses: list[str] = []
-        params: list[Any] = [live_cutoff, now_int, now_int, *origin_params]
+        params: list[Any] = [live_cutoff, live_cutoff, asset_type, now_int, now_int, *origin_params]
+        if use_dl:
+            dl_json = json.dumps(
+                download_totals if isinstance(download_totals, dict) else dict(download_totals)
+            )
+            params = [asset_type, dl_json, *params]
         if q:
             like = (
                 "%" + q.lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
             )
-            clauses.append(
-                "(lower(repo) LIKE ? ESCAPE '\\' OR lower(COALESCE(hf_repo, '')) LIKE ? ESCAPE '\\' OR lower(license) LIKE ? ESCAPE '\\')"
-            )
+            if asset_type == "dataset":
+                clauses.append(
+                    "(lower(CASE WHEN substr(repo, 1, 9) = 'datasets/' THEN substr(repo, 10) ELSE repo END) LIKE ? ESCAPE '\\' "
+                    "OR lower(COALESCE(hf_repo, '')) LIKE ? ESCAPE '\\' OR lower(license) LIKE ? ESCAPE '\\')"
+                )
+            else:
+                clauses.append(
+                    "(lower(repo) LIKE ? ESCAPE '\\' OR lower(COALESCE(hf_repo, '')) LIKE ? ESCAPE '\\' OR lower(license) LIKE ? ESCAPE '\\')"
+                )
             params.extend((like, like, like))
         if role:
             clauses.append("role = ?")
@@ -2243,6 +2661,12 @@ class Store:
         if license_spdx:
             clauses.append("lower(license) = lower(?)")
             params.append(license_spdx)
+        if dataset_format:
+            clauses.append("dataset_format = ?")
+            params.append(dataset_format.strip().lower())
+        if license_open is not None:
+            clauses.append("license_open = ?")
+            params.append(1 if license_open else 0)
         if pubkey:
             clauses.append("pubkey = ?")
             params.append(pubkey)
@@ -2260,6 +2684,10 @@ class Store:
         if max_total_bytes is not None:
             clauses.append("total_bytes IS NOT NULL AND total_bytes > 0 AND total_bytes <= ?")
             params.append(int(max_total_bytes))
+        vis_sql, vis_params = self._discovery_visible_sql(small_release_max_bytes)
+        if vis_sql:
+            clauses.append(vis_sql)
+            params.extend(vis_params)
         if max_seeders is not None or sort == "needs_seeders":
             clauses.append(
                 "ss_seeders IS NOT NULL AND ss_trackers_ok > 0 "
@@ -2298,22 +2726,36 @@ class Store:
                     subq = (
                         "EXISTS (SELECT 1 FROM manifests m2 "
                         "WHERE m2.pubkey = models.pubkey AND m2.repo = models.repo "
+                        "AND m2.asset_type = ? AND m2.visible = 1 "
                         f"AND length(m2.btmh) = 64 AND m2.btmh IN ({ph}))"
                     )
                     clauses.append(subq if has_bounty else f"NOT {subq}")
+                    params.append(asset_type)
                     params.extend(btmhs)
 
+        live_first_order = (
+            "is_live DESC, "
+            "CASE WHEN is_live = 1 THEN COALESCE(ss_seeders, 0) ELSE -1 END DESC, "
+            "latest_created_at DESC, pubkey ASC, repo ASC"
+        )
         order_map = {
             "added": "added_at DESC, latest_created_at DESC, pubkey ASC, repo ASC",
-            "live_first": (
-                "is_live DESC, "
-                "CASE WHEN is_live = 1 THEN COALESCE(ss_seeders, 0) ELSE -1 END DESC, "
-                "latest_created_at DESC, pubkey ASC, repo ASC"
-            ),
+            "live_first": live_first_order,
             "newest": "latest_created_at DESC, pubkey ASC, repo ASC",
             "seeders": (
-                "CASE WHEN ss_seeders IS NULL THEN 1 ELSE 0 END ASC, "
-                "COALESCE(ss_seeders, -1) DESC, latest_created_at DESC, pubkey ASC, repo ASC"
+                (
+                    "ds_seeders_known DESC, "
+                    "CASE WHEN ds_seeders_known = 1 THEN ss_seeders ELSE -1 END DESC, "
+                    "latest_created_at DESC, pubkey ASC, repo ASC"
+                )
+                if asset_type == "dataset"
+                else (
+                    "CASE WHEN ss_seeders IS NULL THEN 1 ELSE 0 END ASC, "
+                    "COALESCE(ss_seeders, -1) DESC, latest_created_at DESC, pubkey ASC, repo ASC"
+                )
+            ),
+            "downloads": (
+                f"COALESCE(d_n, 0) DESC, {live_first_order}" if use_dl else live_first_order
             ),
             "size_asc": (
                 "CASE WHEN total_bytes IS NULL THEN 1 ELSE 0 END ASC, "
@@ -2330,13 +2772,15 @@ class Store:
             ),
         }
         order_sql = order_map.get(sort, order_map["live_first"])
+        dl_col = ", d_n AS tracker_completed" if use_dl else ""
         where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        count_params = params[2:] if use_dl else params
         with self._lock:
             if want_total:
                 if out_meta is not None:
                     cnt_row = self._conn.execute(
-                        f"{cte} SELECT COUNT(*), MIN(ss_last_ok_at) FROM models{where}",
-                        tuple(params),
+                        f"{count_cte} SELECT COUNT(*), MIN(ss_last_ok_at) FROM models{where}",
+                        tuple(count_params),
                     ).fetchone()
                     total = int(cnt_row[0])
                     out_meta["min_last_ok_at"] = (
@@ -2345,7 +2789,7 @@ class Store:
                 else:
                     total = int(
                         self._conn.execute(
-                            f"{cte} SELECT COUNT(*) FROM models{where}", tuple(params)
+                            f"{count_cte} SELECT COUNT(*) FROM models{where}", tuple(count_params)
                         ).fetchone()[0]
                     )
             else:
@@ -2356,21 +2800,44 @@ class Store:
                 f"rev_count, total_bytes, file_count, summary, trackers_json, "
                 f"ext_source, ext_source_url, torrent_sha, has_inline_torrent, "
                 f"min_variant_bytes, variant_count, "
+                f"asset_type, visible, license_open, dataset_format, dataset_rows, "
                 f"refs_json, tags_json, "
                 f"ss_seeders, ss_leechers, ss_completed, ss_checked_at, ss_last_ok_at, "
-                f"ss_trackers_ok, ss_trackers_total "
+                f"ss_trackers_ok, ss_trackers_total{dl_col} "
                 f"FROM models{where} "
                 f"ORDER BY {order_sql} "
                 f"LIMIT ? OFFSET ?",
                 (*params, eff_limit, eff_offset),
             ).fetchall()
-        return [dict(r) for r in rows], total
+            out_rows = [dict(r) for r in rows]
+            if asset_type == "dataset":
+                for r in out_rows:
+                    if not (r.get("refs_json") or r.get("tags_json")):
+                        continue
+                    vis = {
+                        str(vr[0])
+                        for vr in self._conn.execute(
+                            "SELECT revision FROM manifests WHERE pubkey=? AND repo=? AND asset_type='dataset' AND visible=1",
+                            (r["pubkey"], r["repo"]),
+                        ).fetchall()
+                    }
+                    for col in ("refs_json", "tags_json"):
+                        if raw_m := r.get(col):
+                            parsed = json.loads(raw_m) if isinstance(raw_m, str) else {}
+                            if isinstance(parsed, dict):
+                                r[col] = json.dumps(
+                                    {k: v for k, v in parsed.items() if str(v) in vis},
+                                    separators=(",", ":"),
+                                    sort_keys=True,
+                                )
+        return out_rows, total
 
     def catalog_model_facets(
         self,
         *,
         trusted_external_pubkeys: frozenset[str] | None = None,
         official_registry_btihs: frozenset[str] | None = None,
+        small_release_max_bytes: int | None = None,
     ) -> dict[str, list[str]]:
         origin_expr, origin_params = self._origin_sql_case(
             "role",
@@ -2382,69 +2849,122 @@ class Store:
             trusted_external_pubkeys=trusted_external_pubkeys,
             official_registry_btihs=official_registry_btihs,
         )
+        vis_sql, vis_params = self._discovery_visible_sql(small_release_max_bytes)
+        vis_and = f" AND {vis_sql}" if vis_sql else ""
+        base_cte = (
+            "WITH ranked AS ("
+            "SELECT m.pubkey, m.repo, m.btih, m.hf_repo, m.license, m.role, "
+            "m.ext_source, m.ext_source_url, m.total_bytes, m.file_count, m.release_kind, "
+            "ROW_NUMBER() OVER (PARTITION BY m.pubkey, m.repo "
+            "ORDER BY CASE WHEN json_extract(r.refs_json, '$.main') = m.revision THEN 0 ELSE 1 END, "
+            "m.created_at DESC, m.event_id ASC) AS rn "
+            "FROM manifests m "
+            "LEFT JOIN refs r ON r.pubkey = m.pubkey AND r.repo = m.repo "
+            "WHERE m.asset_type = 'model' AND m.visible = 1"
+            f"), visible AS (SELECT * FROM ranked WHERE rn = 1{vis_and}) "
+        )
         with self._lock:
             lics = [
                 str(r[0])
                 for r in self._conn.execute(
-                    "SELECT DISTINCT license FROM manifests ORDER BY lower(license) ASC LIMIT 200"
+                    base_cte
+                    + "SELECT DISTINCT license FROM visible ORDER BY lower(license) ASC LIMIT 200",
+                    tuple(vis_params),
                 ).fetchall()
             ]
             roles = [
                 str(r[0])
                 for r in self._conn.execute(
-                    "SELECT DISTINCT role FROM manifests ORDER BY role ASC LIMIT 16"
+                    base_cte + "SELECT DISTINCT role FROM visible ORDER BY role ASC LIMIT 16",
+                    tuple(vis_params),
                 ).fetchall()
             ]
             origins = [
                 str(r[0])
                 for r in self._conn.execute(
-                    f"SELECT DISTINCT {origin_expr} AS origin "
-                    f"FROM manifests ORDER BY origin ASC LIMIT 16",
-                    tuple(origin_params),
+                    base_cte
+                    + f"SELECT DISTINCT {origin_expr} AS origin FROM visible ORDER BY origin ASC LIMIT 16",
+                    (*vis_params, *origin_params),
                 ).fetchall()
             ]
         return {"licenses": lics, "roles": roles, "origins": origins}
 
+    def catalog_dataset_facets(self) -> dict[str, list[str]]:
+        base_cte = (
+            "WITH ranked AS ("
+            "SELECT m.pubkey, m.repo, m.license, m.dataset_format, "
+            "ROW_NUMBER() OVER (PARTITION BY m.pubkey, m.repo "
+            "ORDER BY CASE WHEN json_extract(r.refs_json, '$.main') = m.revision THEN 0 ELSE 1 END, "
+            "m.created_at DESC, m.event_id ASC) AS rn "
+            "FROM manifests m "
+            "LEFT JOIN refs r ON r.pubkey = m.pubkey AND r.repo = m.repo "
+            "WHERE m.asset_type = 'dataset' AND m.visible = 1"
+            "), visible AS (SELECT * FROM ranked WHERE rn = 1) "
+        )
+        with self._lock:
+            formats = [
+                str(r[0])
+                for r in self._conn.execute(
+                    base_cte + "SELECT DISTINCT dataset_format FROM visible "
+                    "WHERE dataset_format != '' ORDER BY dataset_format ASC LIMIT 16"
+                ).fetchall()
+            ]
+            lics = [
+                str(r[0])
+                for r in self._conn.execute(
+                    base_cte
+                    + "SELECT DISTINCT license FROM visible ORDER BY lower(license) ASC LIMIT 200"
+                ).fetchall()
+            ]
+        return {"formats": formats, "licenses": lics}
+
     def catalog_get_repo_manifests(
-        self, pubkey: str, repo: str, *, limit: int = 100
+        self, pubkey: str, repo: str, *, asset_type: str = "model", limit: int = 100
     ) -> list[dict[str, Any]]:
         eff_limit = max(1, min(int(limit), 200))
         with self._lock:
             rows = self._conn.execute(
                 "SELECT pubkey, repo, revision, event_id, created_at, btih, btmh, "
-                "hf_repo, hf_commit, license, verified, role, release_kind, file_count, total_bytes "
-                "FROM manifests WHERE pubkey=? AND repo=? "
+                "hf_repo, hf_commit, license, verified, role, release_kind, file_count, total_bytes, "
+                "asset_type, visible, license_open, dataset_format, dataset_rows "
+                "FROM manifests WHERE pubkey=? AND repo=? AND asset_type=? AND visible=1 "
                 "ORDER BY created_at DESC, event_id ASC LIMIT ?",
-                (pubkey, repo, eff_limit),
+                (pubkey, repo, asset_type, eff_limit),
             ).fetchall()
         return [dict(r) for r in rows]
 
-    def catalog_get_repo_added_at(self, pubkey: str, repo: str) -> int | None:
+    def catalog_get_repo_added_at(
+        self, pubkey: str, repo: str, *, asset_type: str = "model"
+    ) -> int | None:
         """Return earliest retained manifest created_at across all revisions of (pubkey, repo)."""
         r = self._one(
-            "SELECT MIN(created_at) AS added_at FROM manifests WHERE pubkey=? AND repo=?",
-            (pubkey, repo),
+            "SELECT MIN(created_at) AS added_at FROM manifests "
+            "WHERE pubkey=? AND repo=? AND asset_type=? AND visible=1",
+            (pubkey, repo, asset_type),
         )
         if r is None or r["added_at"] is None:
             return None
         return int(r["added_at"])
 
-    def catalog_get_manifest_json(self, pubkey: str, repo: str, revision: str) -> str | None:
+    def catalog_get_manifest_json(
+        self, pubkey: str, repo: str, revision: str, *, asset_type: str = "model"
+    ) -> str | None:
         r = self._one(
-            "SELECT manifest_json FROM manifests WHERE pubkey=? AND repo=? AND revision=?",
-            (pubkey, repo, revision),
+            "SELECT manifest_json FROM manifests "
+            "WHERE pubkey=? AND repo=? AND revision=? AND asset_type=? AND visible=1",
+            (pubkey, repo, revision, asset_type),
         )
         return str(r["manifest_json"]) if r is not None else None
 
     def catalog_get_repo_manifest_row(
-        self, pubkey: str, repo: str, revision: str
+        self, pubkey: str, repo: str, revision: str, *, asset_type: str = "model"
     ) -> dict[str, Any] | None:
         r = self._one(
             "SELECT pubkey, repo, revision, event_id, created_at, btih, btmh, "
             "hf_repo, hf_commit, license, verified, role, release_kind, file_count, total_bytes, "
-            "manifest_json "
-            "FROM manifests WHERE pubkey=? AND repo=? AND revision=?",
-            (pubkey, repo, revision),
+            "asset_type, visible, license_open, dataset_format, dataset_rows, manifest_json "
+            "FROM manifests WHERE pubkey=? AND repo=? AND revision=? AND asset_type=? AND visible=1",
+            (pubkey, repo, revision, asset_type),
         )
         return dict(r) if r is not None else None
 
@@ -2474,7 +2994,8 @@ class Store:
         with self._lock:
             rows = self._conn.execute(
                 "SELECT pubkey, repo, revision, event_id, verified, created_at, "
-                "hf_repo, license, total_bytes, file_count, manifest_digest "
+                "hf_repo, license, total_bytes, file_count, manifest_digest, "
+                "asset_type, visible, license_open "
                 f"FROM manifests WHERE {where} "
                 "ORDER BY verified DESC, created_at DESC, pubkey ASC, repo ASC "
                 "LIMIT ?",
@@ -2489,7 +3010,7 @@ class Store:
         with self._lock:
             rows = self._conn.execute(
                 "SELECT pubkey, repo, revision, verified, created_at "
-                "FROM manifests WHERE length(btmh) = 64 AND btmh=? "
+                "FROM manifests WHERE asset_type='model' AND visible=1 AND length(btmh) = 64 AND btmh=? "
                 "ORDER BY verified DESC, created_at DESC, pubkey ASC, repo ASC LIMIT ?",
                 (btmh, eff_limit),
             ).fetchall()
@@ -2674,17 +3195,29 @@ class Store:
         return [str(r[0]) for r in rows]
 
     def catalog_has_publisher(
-        self, pubkey: str, *, escrow_only: bool = False, allow_loopback: bool = True
+        self,
+        pubkey: str,
+        *,
+        escrow_only: bool = False,
+        allow_loopback: bool = True,
+        exclude_offer_event_ids: frozenset[str] | None = None,
     ) -> bool:
-        if self._one("SELECT 1 FROM manifests WHERE pubkey=? LIMIT 1", (pubkey,)) is not None:
+        if (
+            self._one(
+                "SELECT 1 FROM manifests WHERE pubkey=? AND visible=1 LIMIT 1",
+                (pubkey,),
+            )
+            is not None
+        ):
             return True
         extra_sql, extra_params = self._escrow_offer_sql_filter(
             escrow_only=escrow_only, allow_loopback=allow_loopback
         )
+        excl_sql, excl_params = self._exclude_offer_ids_sql(exclude_offer_event_ids)
         return (
             self._one(
-                f"SELECT 1 FROM bounty_events WHERE kind=33005 AND pubkey=?{extra_sql} LIMIT 1",
-                (pubkey, *extra_params),
+                f"SELECT 1 FROM bounty_events WHERE kind=33005 AND pubkey=?{extra_sql}{excl_sql} LIMIT 1",
+                (pubkey, *extra_params, *excl_params),
             )
             is not None
         )
@@ -2700,7 +3233,8 @@ class Store:
         cap = max(1, int(max_trackers_per_swarm))
         with self._lock:
             cur = self._conn.execute(
-                "SELECT btih, btmh, trackers_json FROM manifests "
+                "SELECT btih, btmh, trackers_json, asset_type FROM manifests "
+                "WHERE visible = 1 "
                 "ORDER BY btih ASC, verified DESC, created_at ASC"
             )
             while True:
@@ -2714,7 +3248,11 @@ class Store:
                     btmh = str(r["btmh"] or "").strip().lower()
                     if len(btmh) != 64:
                         btmh = ""
-                    entry = swarms.setdefault(btih, {"btih": btih, "btmh": btmh, "trackers": []})
+                    entry = swarms.setdefault(
+                        btih, {"btih": btih, "btmh": btmh, "trackers": [], "has_model": False}
+                    )
+                    if str(r["asset_type"] or "model") == "model":
+                        entry["has_model"] = True
                     if btmh and not entry["btmh"]:
                         entry["btmh"] = btmh
                     tr_list = entry["trackers"]
@@ -2889,7 +3427,8 @@ class Store:
         shas: set[str] = set()
         with self._lock:
             rows = self._conn.execute(
-                "SELECT lower(btih), lower(torrent_sha) FROM manifests WHERE pubkey=? AND repo=?",
+                "SELECT lower(btih), lower(torrent_sha) FROM manifests "
+                "WHERE pubkey=? AND repo=? AND asset_type='model' AND visible=1",
                 (pubkey, repo),
             ).fetchall()
         for r in rows:
@@ -2901,14 +3440,18 @@ class Store:
                 shas.add(raw_sha)
         return frozenset(btihs), frozenset(shas)
 
-    def catalog_distinct_publishers(self) -> list[str]:
-        """Return sorted distinct publisher pubkeys from manifests and Kind 33005 bounty sponsors."""
+    def catalog_distinct_publishers(
+        self, *, exclude_offer_event_ids: frozenset[str] | None = None
+    ) -> list[str]:
+        """Return sorted distinct publisher pubkeys from visible manifests and non-dataset bounty sponsors."""
+        excl_sql, excl_params = self._exclude_offer_ids_sql(exclude_offer_event_ids)
         with self._lock:
             rows = self._conn.execute(
-                "SELECT pubkey FROM manifests "
+                "SELECT pubkey FROM manifests WHERE visible=1 "
                 "UNION "
-                "SELECT pubkey FROM bounty_events WHERE kind=33005 "
-                "ORDER BY pubkey ASC"
+                f"SELECT pubkey FROM bounty_events WHERE kind=33005{excl_sql} "
+                "ORDER BY pubkey ASC",
+                tuple(excl_params),
             ).fetchall()
         return [str(r[0]) for r in rows]
 
@@ -2930,9 +3473,11 @@ class Store:
             if cur is not None:
                 cur_ts = int(cur["profile_created_at"])
                 cur_eid = str(cur["profile_event_id"])
-                if ts < cur_ts or (ts == cur_ts and eid >= cur_eid):
+                cur_claim = str(cur["claim"])
+                named_upgrade = ts == cur_ts and eid == cur_eid and cur_claim == "" and "@" in cl
+                if not named_upgrade and (ts < cur_ts or (ts == cur_ts and eid >= cur_eid)):
                     return False
-                if cl != str(cur["claim"]):
+                if cl != cur_claim:
                     self._conn.execute(
                         "UPDATE publisher_domains "
                         "SET profile_event_id=?, profile_created_at=?, claim=?, "
@@ -2956,18 +3501,47 @@ class Store:
             )
             return True
 
+    @staticmethod
+    def _disposable_claim_sql(col: str = "claim") -> tuple[str, list[Any]]:
+        bare = (
+            f"rtrim(lower(CASE WHEN instr({col}, '@') > 0 "
+            f"THEN substr({col}, instr({col}, '@') + 1) ELSE {col} END), '.')"
+        )
+        parts: list[str] = []
+        params: list[Any] = []
+        for dom in sorted(DISPOSABLE_BADGE_DOMAINS):
+            sfx = "." + dom
+            parts.append(f"({bare} = ? OR substr({bare}, -?) = ?)")
+            params.extend((dom, len(sfx), sfx))
+        if not parts:
+            return "0", []
+        return "(" + " OR ".join(parts) + ")", params
+
     def due_publisher_domains(self, now: float, limit: int = 20) -> list[str]:
-        """Return distinct non-empty claimed domains whose check is due, oldest first."""
+        """Return at most one due claim per bare domain, oldest due first."""
         eff_lim = max(1, int(limit))
+        disp_sql, disp_params = self._disposable_claim_sql("claim")
         with self._lock:
             rows = self._conn.execute(
-                "SELECT claim, MIN(next_check_at) AS due_at "
+                "WITH due AS ("
+                "SELECT claim, "
+                "CASE WHEN instr(claim, '@') > 0 "
+                "THEN substr(claim, instr(claim, '@') + 1) "
+                "ELSE claim END AS bare_dom, "
+                "MIN(next_check_at) AS due_at "
                 "FROM publisher_domains "
-                "WHERE claim != '' AND next_check_at <= ? "
-                "GROUP BY claim "
+                f"WHERE claim != '' AND next_check_at <= ? AND NOT {disp_sql} "
+                "GROUP BY claim"
+                "), per_domain AS ("
+                "SELECT claim, due_at, "
+                "ROW_NUMBER() OVER (PARTITION BY bare_dom ORDER BY due_at ASC, claim ASC) AS rn "
+                "FROM due"
+                ") "
+                "SELECT claim FROM per_domain "
+                "WHERE rn = 1 "
                 "ORDER BY due_at ASC, claim ASC "
                 "LIMIT ?",
-                (float(now), eff_lim),
+                (float(now), *disp_params, eff_lim),
             ).fetchall()
         return [str(r["claim"]) for r in rows]
 
@@ -3017,11 +3591,12 @@ class Store:
     def verified_publisher_domains(self, now: float) -> dict[str, str]:
         """Return `{pubkey: domain}` for claims with `last_ok_at > 0` within the 24h grace window."""
         ts_now = float(now)
+        disp_sql, disp_params = self._disposable_claim_sql("claim")
         with self._lock:
             rows = self._conn.execute(
                 "SELECT pubkey, claim FROM publisher_domains "
-                "WHERE claim != '' AND last_ok_at > 0 AND last_ok_at + ? > ?",
-                (float(DOMAIN_GRACE_S), ts_now),
+                f"WHERE claim != '' AND last_ok_at > 0 AND last_ok_at + ? > ? AND NOT {disp_sql}",
+                (float(DOMAIN_GRACE_S), ts_now, *disp_params),
             ).fetchall()
         return {str(r["pubkey"]): str(r["claim"]) for r in rows}
 
@@ -3046,6 +3621,66 @@ class Store:
                 )
                 removed += int(cur.rowcount or 0)
         return removed
+
+    def catalog_guard_stats(
+        self,
+        *,
+        now: int,
+        include_blocked: bool,
+        burst_exempt_pubkeys: frozenset[str],
+        ignored_pubkeys: frozenset[str],
+    ) -> dict[str, Any]:
+        """Compute aggregate /healthz.catalog_guard counters over signed timestamps (D4)."""
+        now_int = int(now)
+        win_start = now_int - 3600
+        burst_excl = sorted({p.lower() for p in (burst_exempt_pubkeys | ignored_pubkeys) if p})
+        burst_and = (
+            f" AND pubkey NOT IN ({','.join('?' for _ in burst_excl)})" if burst_excl else ""
+        )
+        burst_sql = (
+            "WITH repo_first AS ("
+            "SELECT pubkey, repo, MIN(created_at) AS first_at FROM manifests "
+            f"WHERE asset_type='model' AND visible=1{burst_and} "
+            "GROUP BY pubkey, repo"
+            "), recent_by_pub AS ("
+            "SELECT pubkey, COUNT(*) AS repo_cnt FROM repo_first "
+            "WHERE first_at > ? AND first_at <= ? GROUP BY pubkey"
+            ") SELECT COALESCE(SUM(repo_cnt), 0), COALESCE(MAX(repo_cnt), 0) FROM recent_by_pub"
+        )
+        blocked_claims: int | None = None
+        blocked_claims_1h: int | None = None
+        latest_blocked_claim_at: int | None = None
+        with self._lock:
+            row = self._conn.execute(burst_sql, (*burst_excl, win_start, now_int)).fetchone()
+            new_repos_1h = int(row[0])
+            max_repos_1h = int(row[1])
+            if include_blocked:
+                disp_sql, disp_params = self._disposable_claim_sql("claim")
+                ign_excl = sorted({p.lower() for p in ignored_pubkeys if p})
+                ign_and = (
+                    f" AND pubkey NOT IN ({','.join('?' for _ in ign_excl)})" if ign_excl else ""
+                )
+                b_row = self._conn.execute(
+                    "SELECT COUNT(*), "
+                    "COALESCE(SUM(CASE WHEN profile_created_at > ? AND profile_created_at <= ? "
+                    "THEN 1 ELSE 0 END), 0), "
+                    "MAX(profile_created_at) "
+                    "FROM publisher_domains "
+                    f"WHERE claim != '' AND {disp_sql}{ign_and}",
+                    (win_start, now_int, *disp_params, *ign_excl),
+                ).fetchone()
+                blocked_claims = int(b_row[0])
+                blocked_claims_1h = int(b_row[1])
+                latest_blocked_claim_at = int(b_row[2]) if b_row[2] is not None else None
+        return {
+            "as_of": now_int,
+            "blocked_claims": blocked_claims,
+            "blocked_claims_1h": blocked_claims_1h,
+            "latest_blocked_claim_at": latest_blocked_claim_at,
+            "new_repos_1h": new_repos_1h,
+            "max_repos_per_publisher_1h": max_repos_1h,
+            "publishing_burst": bool(max_repos_1h >= 10 or new_repos_1h >= 25),
+        }
 
 
 @contextlib.contextmanager

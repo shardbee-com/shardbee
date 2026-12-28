@@ -57,6 +57,7 @@ from tests.test_escrow_anvil_e2e import (
 # EIP-1193 calls directly to local Anvil JSON-RPC + loopback CatalogServer HTTP API.
 _NODE_DONATE_DRIVER = r"""
 const donate = require(process.env.DONATE_JS_PATH);
+const claim = process.env.CLAIM_JS_PATH ? require(process.env.CLAIM_JS_PATH) : null;
 
 const cfg = JSON.parse(process.env.DRIVER_CONFIG);
 
@@ -214,6 +215,38 @@ const engine = donate.createDonationEngine({
         states: stateLog,
       })
     );
+  } else if (cfg.action === "claim") {
+    if (!claim) throw new Error("CLAIM_JS_PATH not configured");
+    const claimEngine = claim.createClaimEngine({
+      pollIntervalMs: 50,
+      pollTimeoutMs: 15000,
+      fetchFn: async (path, init) => await fetch(cfg.catalogUrl + path, init),
+    });
+    const data = await claimEngine.fetchClaims(cfg.seeder);
+    const raw = (data.items || []).find((it) => it.bounty_id === cfg.bountyId);
+    if (!raw) throw new Error("Bounty not found in claims API: " + cfg.bountyId);
+    const row = claim.parseClaimRow(raw, cfg.seeder);
+    const res = await claimEngine.runClaim({
+      provider,
+      account: cfg.account,
+      row,
+      onState: (st) => stateLog.push(st),
+    });
+    console.log(
+      JSON.stringify({
+        ok: true,
+        status: res.status,
+        txHash: res.txHash || null,
+        claimedAtomic:
+          res.claimed !== undefined
+            ? res.claimed.toString()
+            : res.chainState && res.chainState.claimed !== undefined
+              ? res.chainState.claimed.toString()
+              : null,
+        sentTxs,
+        states: stateLog,
+      })
+    );
   } else {
     throw new Error("Unknown action: " + cfg.action);
   }
@@ -236,12 +269,14 @@ def _run_node_driver(cfg: dict[str, Any]) -> dict[str, Any]:
         / "static"
         / "donate.js"
     )
-    assert donate_js.is_file()
+    claim_js = donate_js.with_name("claim.js")
+    assert donate_js.is_file() and claim_js.is_file()
     proc = subprocess.run(
         [node, "-e", _NODE_DONATE_DRIVER],
         env={
             "PATH": "/usr/local/bin:/usr/bin:/bin",
             "DONATE_JS_PATH": str(donate_js),
+            "CLAIM_JS_PATH": str(claim_js),
             "DRIVER_CONFIG": json.dumps(cfg),
         },
         capture_output=True,
@@ -486,7 +521,7 @@ def test_m15_full_acceptance_base_usdc_polygon_usdt_and_managed_cli(
             )
             await cat_srv.indexer.sync_once()
             app = cat_srv.build_app()
-            runner = web.AppRunner(app)
+            runner = web.AppRunner(app, access_log=None)
             await runner.setup()
             site = web.TCPSite(runner, "127.0.0.1", 0)
             await site.start()
@@ -1084,29 +1119,42 @@ def test_m15_full_acceptance_base_usdc_polygon_usdt_and_managed_cli(
                     await _erc20_balance(rpc_poly, poly_usdt, seeder_evm)
                 ) - seeder_poly_pre == (per_epoch_atomic)
 
+                # Sync vouchers into live catalog and claim custom_bid via claim.js using third-party payer (donor_addr)
+                await cat_srv.indexer.sync_once()
                 seeder_custom_pre = await _erc20_balance(rpc_poly, poly_usdt, seeder_evm)
-                rc_cl_custom, out_cl_custom = await asyncio.to_thread(
-                    _run_seeder_cli,
-                    [
-                        "--home",
-                        str(seeder_home),
-                        "bounty",
-                        "claim",
-                        custom_bid,
-                        "--rpc-url",
-                        rpc_poly_url,
-                        "--private-key-env",
-                        "TEST_SEEDER_CLAIM_PK",
-                        "--wait",
-                        "--relay",
-                        relay.url,
-                        "--allow-loopback",
-                    ],
+                payer_custom_pre = await _erc20_balance(rpc_poly, poly_usdt, donor_addr)
+                claim_res = await asyncio.to_thread(
+                    _run_node_driver,
+                    {
+                        "action": "claim",
+                        "rpcUrl": rpc_poly_url,
+                        "catalogUrl": catalog_url,
+                        "account": donor_addr,
+                        "seeder": seeder_evm,
+                        "bountyId": custom_bid,
+                    },
                 )
-                assert rc_cl_custom == 0, out_cl_custom
+                assert claim_res["ok"] is True and claim_res["status"] == "confirmed", claim_res
+                assert len(claim_res["sentTxs"]) == 1, claim_res
                 assert (
                     await _erc20_balance(rpc_poly, poly_usdt, seeder_evm)
                 ) - seeder_custom_pre == 119_047
+                assert await _erc20_balance(rpc_poly, poly_usdt, donor_addr) == payer_custom_pre
+
+                # Second run must return claimed and send zero transactions
+                claim_res2 = await asyncio.to_thread(
+                    _run_node_driver,
+                    {
+                        "action": "claim",
+                        "rpcUrl": rpc_poly_url,
+                        "catalogUrl": catalog_url,
+                        "account": donor_addr,
+                        "seeder": seeder_evm,
+                        "bountyId": custom_bid,
+                    },
+                )
+                assert claim_res2["ok"] is True and claim_res2["status"] == "claimed", claim_res2
+                assert claim_res2["sentTxs"] == [], claim_res2
 
                 # Warp Anvil 137 past claim_deadline and reclaim unspent funds via CLI 0x<bytes32> --chain polygon!
                 poly_blk = await rpc_poly.call("eth_getBlockByNumber", ["latest", False])

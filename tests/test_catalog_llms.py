@@ -106,6 +106,14 @@ def test_llms_txt_structure_cli_parity_hosts_and_copy_guards() -> None:
     assert "- Total indexed size: 5.0 GiB" in txt
     assert "- Open seeding bounties: 2" in txt
     assert "## Feed" in txt
+    assert (
+        "- [New releases (Atom)](https://shardbee.com/feed.atom): same items and parameters as the RSS feed"
+        in txt
+    )
+    assert (
+        "- [New releases (JSON Feed)](https://shardbee.com/feed.json): same items and parameters as the RSS feed"
+        in txt
+    )
     assert "## Optional" in txt
     assert "[Sitemap](https://shardbee.com/sitemap.xml)" in txt
 
@@ -167,6 +175,8 @@ def test_llms_txt_structure_cli_parity_hosts_and_copy_guards() -> None:
     assert "[Models](/models)" in txt_rel
     assert "## Feed" not in txt_rel
     assert "/feed.xml" not in txt_rel
+    assert "/feed.atom" not in txt_rel
+    assert "/feed.json" not in txt_rel
     assert "## Optional" not in txt_rel
     assert "/sitemap.xml" not in txt_rel
     assert "Total indexed size:" not in txt_rel

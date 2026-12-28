@@ -174,6 +174,271 @@ def test_demo_determinism_all_routes_filters_pagination_and_robots() -> None:
     asyncio.run(_run())
 
 
+def test_models_sort_downloads_api_and_js_probe() -> None:
+    """API accepts sort=downloads (200) while rejecting unknown sorts (400), and JS renders counts only in downloads sort."""
+    import shutil
+    import subprocess
+
+    async def _run_api() -> None:
+        cfg = CatalogConfig(mode="demo", host="127.0.0.1", port=0)
+        srv = CatalogServer(cfg)
+        async with test_utils.TestClient(test_utils.TestServer(srv.build_app())) as cli:
+            r_ok = await cli.get("/api/v1/models?sort=downloads")
+            assert r_ok.status == 200
+            data = await r_ok.json()
+            assert len(data["items"]) > 0
+            assert all(m["tracker_completed"] is None for m in data["items"])
+
+            r_bad = await cli.get("/api/v1/models?sort=not_a_real_sort")
+            assert r_bad.status == 400
+        srv.close()
+
+    asyncio.run(_run_api())
+
+    node = shutil.which("node") or shutil.which("node", path="/usr/local/bin:/usr/bin:/bin")
+    assert node is not None, "node must be available to run catalog.js probe"
+
+    js_path = (
+        Path(__file__).resolve().parents[1]
+        / "src"
+        / "shardbee"
+        / "catalog"
+        / "static"
+        / "catalog.js"
+    )
+    probe = r"""
+const fs = require("fs");
+const assert = require("assert");
+const vm = require("vm");
+
+const code = fs.readFileSync(process.argv[1], "utf8");
+
+function makeNode(tag) {
+  const node = {
+    tagName: String(tag || "div").toUpperCase(),
+    className: "",
+    textContent: "",
+    value: "",
+    checked: false,
+    disabled: false,
+    id: "",
+    dataset: {},
+    attrs: {},
+    children: [],
+    listeners: {},
+    classList: {
+      _set: new Set(),
+      add(c) { this._set.add(c); node.className = [...this._set].join(" "); },
+      remove(c) { this._set.delete(c); node.className = [...this._set].join(" "); },
+      toggle(c, force) {
+        if (force === undefined) {
+          if (this._set.has(c)) this._set.delete(c); else this._set.add(c);
+        } else if (force) this._set.add(c);
+        else this._set.delete(c);
+        node.className = [...this._set].join(" ");
+      },
+      contains(c) { return this._set.has(c); },
+    },
+    get firstChild() { return this.children[0] || null; },
+    removeChild(ch) {
+      const i = this.children.indexOf(ch);
+      if (i >= 0) this.children.splice(i, 1);
+      return ch;
+    },
+    appendChild(ch) { this.children.push(ch); return ch; },
+    append(...chs) {
+      for (const c of chs) {
+        if (c == null) throw new TypeError("null child passed to append()");
+        this.children.push(c);
+      }
+    },
+    setAttribute(k, v) {
+      this.attrs[k] = String(v);
+      if (k === "id") this.id = String(v);
+      if (k === "class") {
+        this.className = String(v);
+        this.classList._set = new Set(String(v).split(/\s+/).filter(Boolean));
+      }
+      if (k.startsWith("data-")) {
+        const camel = k.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+        this.dataset[camel] = String(v);
+      }
+    },
+    getAttribute(k) { return this.attrs[k] !== undefined ? this.attrs[k] : null; },
+    addEventListener(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); },
+    scrollIntoView() {},
+    cloneNode() {
+      const copy = makeNode(this.tagName);
+      copy.className = this.className;
+      copy.attrs = { ...this.attrs };
+      copy.textContent = this.textContent;
+      return copy;
+    },
+  };
+  return node;
+}
+
+function walk(node, fn) {
+  if (!node || typeof node !== "object") return;
+  fn(node);
+  for (const ch of (node.children || [])) walk(ch, fn);
+}
+function findAll(root, pred) {
+  const out = [];
+  walk(root, (n) => { if (pred(n)) out.push(n); });
+  return out;
+}
+function textOf(node) {
+  if (!node) return "";
+  if (typeof node === "string") return node;
+  if (node.nodeType === 3) return node.textContent || "";
+  return (node.textContent || "") + (node.children || []).map(textOf).join("");
+}
+
+function runScenario(initialUrl, fetchMap) {
+  const urlObj = new URL(initialUrl, "https://shardbee.example");
+  const appEl = makeNode("div");
+  appEl.id = "catalog-app";
+  appEl.dataset = { appName: "shardbee", mode: "live", route: "models" };
+  const mainEl = makeNode("main");
+  mainEl.id = "catalog-main";
+  const toastEl = makeNode("div");
+  const netToggle = makeNode("button");
+  const netDrawer = makeNode("div");
+  const tplCheck = makeNode("template");
+  const sealNode = makeNode("svg");
+  sealNode.setAttribute("class", "badge-seal");
+  tplCheck.content = sealNode;
+
+  const doc = {
+    title: "",
+    body: makeNode("body"),
+    createElement: makeNode,
+    createTextNode: (t) => ({ nodeType: 3, textContent: String(t) }),
+    getElementById(id) {
+      if (id === "catalog-app") return appEl;
+      if (id === "catalog-main") return mainEl;
+      if (id === "toast") return toastEl;
+      if (id === "network-toggle") return netToggle;
+      if (id === "network-drawer") return netDrawer;
+      if (id === "tpl-verified-check") return tplCheck;
+      return findAll(mainEl, (n) => n.id === id)[0] || null;
+    },
+    querySelectorAll() { return []; },
+  };
+  const sandbox = {
+    console, URL, URLSearchParams, Date, Number, String, Boolean, Array, Object, Set, Map,
+    Math, RegExp, Error, Promise, encodeURIComponent, decodeURIComponent, setTimeout, clearTimeout,
+    navigator: {},
+    document: doc,
+    fetch: async (path) => {
+      const data = typeof fetchMap === "function" ? await fetchMap(path) : fetchMap[path];
+      if (!data) return { ok: false, status: 404, json: async () => ({ error: "not found" }) };
+      return { ok: true, status: 200, json: async () => data };
+    },
+  };
+  sandbox.window = {
+    location: { origin: urlObj.origin, pathname: urlObj.pathname, search: urlObj.search, hash: urlObj.hash },
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    history: { pushState() {}, replaceState() {} },
+    matchMedia: () => ({ matches: false }),
+    scrollTo() {},
+    addEventListener() {},
+  };
+  vm.runInNewContext(code, sandbox);
+  return new Promise((resolve) => setTimeout(() => resolve({ mainEl, doc }), 50));
+}
+
+function mkModel(overrides) {
+  return Object.assign({
+    pubkey: "a".repeat(64),
+    npub: "npub1abcdefgh1234567890wxyz",
+    repo: "org/model",
+    revision: "1".repeat(40),
+    btih: "2".repeat(40),
+    btmh: "3".repeat(64),
+    origin: "native",
+    origin_label: "Native on ShardBee",
+    verified: true,
+    verification_status: "torrent_verified",
+    verification_label: "Torrent checked",
+    pull_supported: true,
+    license: "Apache-2.0",
+    file_count: 2,
+    total_bytes: 2048,
+    created_at: 1750000000,
+    added_at: 1750000000,
+    publisher_official: false,
+    publisher_domain: null,
+    tracker_completed: null,
+  }, overrides);
+}
+
+(async () => {
+  const itemsForDownloads = () => [
+    mkModel({ repo: "org/one", tracker_completed: 1 }),
+    mkModel({ repo: "org/twelve", tracker_completed: 12 }),
+    mkModel({ repo: "org/zero", tracker_completed: 0 }),
+    mkModel({ repo: "org/unknown", tracker_completed: null }),
+  ];
+
+  // 1. sort=downloads renders option + exact singular/plural suffixes after size, hides 0 and null.
+  const dlRequestedUrls = [];
+  const sDl = await runScenario("/models?sort=downloads", (p) => {
+    dlRequestedUrls.push(p);
+    return p.startsWith("/api/v1/models")
+      ? { total: 4, limit: 24, offset: 0, server_time: 1750000100, facets: { licenses: [], origins: [] }, items: itemsForDownloads() }
+      : null;
+  });
+  assert(
+    dlRequestedUrls.some((u) => {
+      if (!u.startsWith("/api/v1/models?")) return false;
+      return new URL(u, "https://shardbee.example").searchParams.get("sort") === "downloads";
+    }),
+    "expected outgoing /api/v1/models request with sort=downloads, got: " + JSON.stringify(dlRequestedUrls)
+  );
+  const sortOptions = findAll(sDl.mainEl, (n) => n.tagName === "OPTION");
+  const dlOpt = sortOptions.find((o) => o.value === "downloads" && textOf(o) === "Most downloaded");
+  assert(dlOpt, "missing Most downloaded option");
+  const seedersIdx = sortOptions.findIndex((o) => o.value === "seeders");
+  const dlIdx = sortOptions.findIndex((o) => o.value === "downloads");
+  assert.strictEqual(dlIdx, seedersIdx + 1, "Most downloaded must appear directly after Most seeders");
+
+  const hasClass = (n, cls) => typeof n.className === "string" && n.className.split(/\s+/).includes(cls);
+  const statsNodes = findAll(sDl.mainEl, (n) => hasClass(n, "model-card-stats"));
+  assert.strictEqual(statsNodes.length, 4);
+  assert.strictEqual(textOf(statsNodes[0]), "Apache-2.0 · 2 files · 2.0 KiB · 1+ completed download");
+  assert.strictEqual(textOf(statsNodes[1]), "Apache-2.0 · 2 files · 2.0 KiB · 12+ completed downloads");
+  assert.strictEqual(textOf(statsNodes[2]), "Apache-2.0 · 2 files · 2.0 KiB");
+  assert.strictEqual(textOf(statsNodes[3]), "Apache-2.0 · 2 files · 2.0 KiB");
+
+  // 2. Every other sort hides tracker_completed even if present on items.
+  for (const otherSort of ["added", "live_first", "newest", "seeders", "size_asc", "size_desc"]) {
+    const sOther = await runScenario("/models?sort=" + otherSort, (p) =>
+      p.startsWith("/api/v1/models")
+        ? { total: 2, limit: 24, offset: 0, server_time: 1750000100, facets: { licenses: [], origins: [] }, items: [mkModel({ repo: "org/a", tracker_completed: 1 }), mkModel({ repo: "org/b", tracker_completed: 12 })] }
+        : null
+    );
+    const otherStats = findAll(sOther.mainEl, (n) => hasClass(n, "model-card-stats"));
+    assert.strictEqual(otherStats.length, 2, "sort=" + otherSort);
+    for (const stNode of otherStats) {
+      assert.strictEqual(textOf(stNode), "Apache-2.0 · 2 files · 2.0 KiB", "unexpected count in sort=" + otherSort);
+    }
+  }
+  console.log("DOWNLOADS_SORT_DOM_OK");
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+    proc = subprocess.run(
+        [node, "-e", probe, str(js_path)],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    assert "DOWNLOADS_SORT_DOM_OK" in proc.stdout
+
+
 def test_proxy_accurate_snippets_and_missing_main_ref_handling() -> None:
     async def _run() -> None:
         srv = CatalogServer(CatalogConfig(mode="demo"))
@@ -537,8 +802,17 @@ def test_m7_read_models_open_counts_model_meta_serve_command_and_ssr_shell() -> 
                 }
                 assert pub_models["open-llm/Hermes-3-8B-Apache"]["open_bounty_count"] == 0
 
+                pub_labs = demo_keypair("publisher-labs").npub
+                for _ in range(2):
+                    m_det = await (
+                        await cli.get(f"/api/v1/models/{pub_labs}/open-weights-7b")
+                    ).json()
+                    assert len(m_det["bounties"]) == 1
+                    assert "asset_type" not in m_det["bounties"][0]
+
                 b_items = (await (await cli.get("/api/v1/bounties")).json())["items"]
                 for b in b_items:
+                    assert b["asset_type"] == "model"
                     assert isinstance(b["model_total_bytes"], int) and b["model_total_bytes"] > 0
                     assert isinstance(b["model_file_count"], int) and b["model_file_count"] > 0
                     assert b["model_license"] in ("Apache-2.0", "MIT")
@@ -666,6 +940,64 @@ def test_m7_read_models_open_counts_model_meta_serve_command_and_ssr_shell() -> 
                 assert "style=" not in live_html
         finally:
             srv_live.close()
+
+    asyncio.run(_run())
+
+
+def test_feed_discovery_links_order_live_vs_demo() -> None:
+    """RSS, Atom, and JSON Feed discovery links appear in order in live mode and are absent in demo mode."""
+
+    async def _run() -> None:
+        srv_live = CatalogServer(
+            CatalogConfig(
+                mode="live",
+                db_path=":memory:",
+                relays=(),
+                public_url="https://shardbee.com",
+                scrape_enabled=False,
+            ),
+            start_sync_loop=False,
+            start_scrape_loop=False,
+        )
+        try:
+            async with test_utils.TestClient(test_utils.TestServer(srv_live.build_app())) as cli:
+                html_live = await (await cli.get("/")).text()
+                rss_link = (
+                    '<link rel="alternate" type="application/rss+xml" '
+                    'title="ShardBee: new model releases" href="https://shardbee.com/feed.xml">'
+                )
+                atom_link = (
+                    '<link rel="alternate" type="application/atom+xml" '
+                    'title="ShardBee: new model releases (Atom)" href="https://shardbee.com/feed.atom">'
+                )
+                json_link = (
+                    '<link rel="alternate" type="application/feed+json" '
+                    'title="ShardBee: new model releases (JSON Feed)" href="https://shardbee.com/feed.json">'
+                )
+                i_rss = html_live.index(rss_link)
+                i_atom = html_live.index(atom_link)
+                i_json = html_live.index(json_link)
+                assert i_rss < i_atom < i_json
+                # Footer stays RSS-only
+                assert '<a href="/feed.xml">RSS</a>' in html_live
+                assert 'href="/feed.atom"' not in html_live
+                assert 'href="/feed.json"' not in html_live
+        finally:
+            srv_live.close()
+
+        srv_demo = CatalogServer(
+            CatalogConfig(mode="demo", public_url="https://shardbee.com"),
+            start_sync_loop=False,
+            start_scrape_loop=False,
+        )
+        try:
+            async with test_utils.TestClient(test_utils.TestServer(srv_demo.build_app())) as cli:
+                html_demo = await (await cli.get("/")).text()
+                assert 'type="application/rss+xml"' not in html_demo
+                assert 'type="application/atom+xml"' not in html_demo
+                assert 'type="application/feed+json"' not in html_demo
+        finally:
+            srv_demo.close()
 
     asyncio.run(_run())
 
@@ -2186,3 +2518,375 @@ function mkModel(overrides) {
     )
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
     assert "DOMAIN_BADGE_DOM_OK" in proc.stdout
+
+
+def test_named_nip05_badge_api_ssr_js_and_publish_copy() -> None:
+    """API, SSR HTML, JS rendering, old-JS safety guard, and publish-page paragraph for named claims."""
+    import shutil
+    import subprocess
+
+    from shardbee.catalog.demo import (
+        DEMO_BASE_TS,
+        _make_gguf,
+        _make_json,
+        _pack_model,
+        demo_keypair,
+    )
+    from shardbee.manifest import build_refs_event
+
+    named_para = (
+        "To use a named address such as alice@example.org, list the same pubkey value under "
+        "alice in nostr.json. In the profile command above, use --nip05 alice@example.org. "
+        "Sign with the same key you use for your models. Once the catalog confirms that the "
+        "address and publisher ID match, the badge shows ✓ alice@example.org."
+    )
+
+    kp_named = demo_keypair("web-named-alice")
+    kp_long = demo_keypair("web-named-long")
+    claim_short = "alice@example.org"
+    claim_long = f"{'a' * 20}@{'b' * 20}.example.org"
+    assert len(claim_long) > 32
+
+    async def _run_http() -> None:
+        cfg = CatalogConfig(
+            mode="live",
+            db_path=":memory:",
+            relays=(),
+            public_url="https://shardbee.example",
+            scrape_enabled=False,
+            verify_publisher_domains=True,
+        )
+        srv = CatalogServer(
+            cfg, start_sync_loop=False, start_scrape_loop=False, start_domain_loop=False
+        )
+        try:
+            for kp, repo in ((kp_named, "org/alice-model"), (kp_long, "org/long-named-model")):
+                ev, body = _pack_model(
+                    kp,
+                    repo=repo,
+                    lic="Apache-2.0",
+                    files_map={
+                        "model.gguf": _make_gguf(repo),
+                        "config.json": _make_json({"repo": repo}),
+                    },
+                    created_at=DEMO_BASE_TS,
+                    label=repo,
+                    summary=f"Summary {repo}",
+                    inline=True,
+                )
+                ref_ev = build_refs_event(
+                    kp, repo, {"main": body["revision"]}, created_at=DEMO_BASE_TS
+                )
+                assert srv.indexer.ingest_events([ev, ref_ev], now=DEMO_BASE_TS + 10).accepted == 2
+            srv.indexer._mark_initial_sync_complete()
+            assert srv.indexer.set_publisher_domains(
+                {kp_named.pubkey_hex: claim_short, kp_long.pubkey_hex: claim_long}
+            )
+
+            async with test_utils.TestClient(test_utils.TestServer(srv.build_app())) as cli:
+                # 1. List & Detail API: publisher_domain is None, publisher_nip05 is set.
+                lst = await (await cli.get("/api/v1/models")).json()
+                by_repo = {m["repo"]: m for m in lst["items"]}
+                assert by_repo["org/alice-model"]["publisher_domain"] is None
+                assert by_repo["org/alice-model"]["publisher_nip05"] == claim_short
+                assert by_repo["org/long-named-model"]["publisher_domain"] is None
+                assert by_repo["org/long-named-model"]["publisher_nip05"] == claim_long
+
+                det = await (
+                    await cli.get(f"/api/v1/models/{kp_named.npub}/org/alice-model")
+                ).json()
+                assert det["publisher_domain"] is None
+                assert det["publisher_nip05"] == claim_short
+
+                # 2. Detail SSR HTML shows full named address.
+                det_html = await (await cli.get(f"/models/{kp_named.npub}/org/alice-model")).text()
+                assert f"✓ {claim_short}" in det_html
+
+                # 3. Publisher API & SSR HTML: domain is None (old JS safe), label & nip05 hold full address.
+                pub_api = await (await cli.get(f"/api/v1/publishers/{kp_named.npub}")).json()
+                ident = pub_api["identity"]
+                assert ident["status"] == "nip05"
+                assert ident["label"] == claim_short
+                assert ident["nip05"] == claim_short
+                assert ident["domain"] is None
+                # Old JS check MUST be false so open tabs never show a verified bare domain.
+                assert not (ident["status"] == "nip05" and bool(ident["domain"]))
+
+                pub_html = await (await cli.get(f"/publishers/{kp_named.npub}")).text()
+                assert f"<title>{claim_short} — Publisher | ShardBee</title>" in pub_html
+                assert f"<strong>✓ {claim_short}</strong>" in pub_html
+
+                # 4. Publish SSR HTML contains the exact named-address paragraph.
+                publish_html = await (await cli.get("/publish")).text()
+                assert named_para in publish_html
+        finally:
+            srv.close()
+
+    asyncio.run(_run_http())
+
+    # 5. Node DOM probe for cards, detail, publisher page (badge/title/breadcrumb), old-JS guard, and /publish copy.
+    node = shutil.which("node") or shutil.which("node", path="/usr/local/bin:/usr/bin:/bin")
+    assert node is not None, "node must be available to run named NIP-05 JS probe"
+    js_path = (
+        Path(__file__).resolve().parents[1]
+        / "src"
+        / "shardbee"
+        / "catalog"
+        / "static"
+        / "catalog.js"
+    )
+    probe = r"""
+const fs = require("fs");
+const assert = require("assert");
+const vm = require("vm");
+
+const code = fs.readFileSync(process.argv[1], "utf8");
+const namedPara = process.argv[2];
+
+function makeNode(tag) {
+  const node = {
+    tagName: String(tag || "div").toUpperCase(),
+    className: "",
+    textContent: "",
+    value: "",
+    checked: false,
+    disabled: false,
+    id: "",
+    dataset: {},
+    attrs: {},
+    children: [],
+    listeners: {},
+    classList: {
+      _set: new Set(),
+      add(c) { this._set.add(c); node.className = [...this._set].join(" "); },
+      remove(c) { this._set.delete(c); node.className = [...this._set].join(" "); },
+      toggle(c, force) {
+        if (force === undefined) {
+          if (this._set.has(c)) this._set.delete(c); else this._set.add(c);
+        } else if (force) this._set.add(c);
+        else this._set.delete(c);
+        node.className = [...this._set].join(" ");
+      },
+      contains(c) { return this._set.has(c); },
+    },
+    get firstChild() { return this.children[0] || null; },
+    removeChild(ch) {
+      const i = this.children.indexOf(ch);
+      if (i >= 0) this.children.splice(i, 1);
+      return ch;
+    },
+    appendChild(ch) { this.children.push(ch); return ch; },
+    append(...chs) {
+      for (const c of chs) {
+        if (c == null) throw new TypeError("null child passed to append()");
+        this.children.push(c);
+      }
+    },
+    setAttribute(k, v) {
+      this.attrs[k] = String(v);
+      if (k === "id") this.id = String(v);
+      if (k === "class") {
+        this.className = String(v);
+        this.classList._set = new Set(String(v).split(/\s+/).filter(Boolean));
+      }
+      if (k.startsWith("data-")) {
+        const camel = k.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+        this.dataset[camel] = String(v);
+      }
+    },
+    getAttribute(k) { return this.attrs[k] !== undefined ? this.attrs[k] : null; },
+    addEventListener(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); },
+    scrollIntoView() {},
+    cloneNode() {
+      const copy = makeNode(this.tagName);
+      copy.className = this.className;
+      copy.attrs = { ...this.attrs };
+      copy.textContent = this.textContent;
+      return copy;
+    },
+  };
+  return node;
+}
+
+function walk(node, fn) {
+  if (!node || typeof node !== "object") return;
+  fn(node);
+  for (const ch of (node.children || [])) walk(ch, fn);
+}
+function findAll(root, pred) {
+  const out = [];
+  walk(root, (n) => { if (pred(n)) out.push(n); });
+  return out;
+}
+function textOf(node) {
+  if (!node) return "";
+  if (typeof node === "string") return node;
+  if (node.nodeType === 3) return node.textContent || "";
+  return (node.textContent || "") + (node.children || []).map(textOf).join("");
+}
+
+function runScenario(initialUrl, fetchMap, { domainChecks = false } = {}) {
+  const urlObj = new URL(initialUrl, "https://shardbee.example");
+  const appEl = makeNode("div");
+  appEl.id = "catalog-app";
+  appEl.dataset = { appName: "shardbee", mode: "live", route: "models" };
+  if (domainChecks) appEl.dataset.domainChecks = "1";
+  const mainEl = makeNode("main");
+  mainEl.id = "catalog-main";
+  const toastEl = makeNode("div");
+  const netToggle = makeNode("button");
+  const netDrawer = makeNode("div");
+  const tplCheck = makeNode("template");
+  const sealNode = makeNode("svg");
+  sealNode.setAttribute("class", "badge-seal");
+  tplCheck.content = sealNode;
+
+  const doc = {
+    title: "",
+    body: makeNode("body"),
+    createElement: makeNode,
+    createTextNode: (t) => ({ nodeType: 3, textContent: String(t) }),
+    getElementById(id) {
+      if (id === "catalog-app") return appEl;
+      if (id === "catalog-main") return mainEl;
+      if (id === "toast") return toastEl;
+      if (id === "network-toggle") return netToggle;
+      if (id === "network-drawer") return netDrawer;
+      if (id === "tpl-verified-check") return tplCheck;
+      return findAll(mainEl, (n) => n.id === id)[0] || null;
+    },
+    querySelectorAll() { return []; },
+  };
+  const sandbox = {
+    console, URL, URLSearchParams, Date, Number, String, Boolean, Array, Object, Set, Map,
+    Math, RegExp, Error, Promise, encodeURIComponent, decodeURIComponent, setTimeout, clearTimeout,
+    navigator: {},
+    document: doc,
+    fetch: async (path) => {
+      const data = typeof fetchMap === "function" ? await fetchMap(path) : fetchMap[path];
+      if (!data) return { ok: false, status: 404, json: async () => ({ error: "not found" }) };
+      return { ok: true, status: 200, json: async () => data };
+    },
+  };
+  sandbox.window = {
+    location: { origin: urlObj.origin, pathname: urlObj.pathname, search: urlObj.search, hash: urlObj.hash },
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    history: { pushState() {}, replaceState() {} },
+    matchMedia: () => ({ matches: false }),
+    scrollTo() {},
+    addEventListener() {},
+  };
+  vm.runInNewContext(code, sandbox);
+  return new Promise((resolve) => setTimeout(() => resolve({ mainEl, doc }), 50));
+}
+
+function mkModel(overrides) {
+  return Object.assign({
+    pubkey: "a".repeat(64),
+    npub: "npub1abcdefgh1234567890wxyz",
+    repo: "org/model",
+    revision: "1".repeat(40),
+    btih: "2".repeat(40),
+    btmh: "3".repeat(64),
+    origin: "native",
+    origin_label: "Native on ShardBee",
+    verified: true,
+    verification_status: "torrent_verified",
+    verification_label: "Torrent checked",
+    pull_supported: true,
+    license: "Apache-2.0",
+    file_count: 1,
+    total_bytes: 1024,
+    created_at: 1750000000,
+    added_at: 1750000000,
+    publisher_official: false,
+    publisher_domain: null,
+    publisher_nip05: null,
+    files: [{ path: "config.json", role: "config", size: 100, sha256: "4".repeat(64) }],
+    trackers: [],
+    refs: {},
+    tags: {},
+    available_revisions: [],
+    bounties: [],
+    snippets: { pull_command: "shardbee pull m", hf_endpoint_supported: true, hf_repo_id: "npub1/m" },
+  }, overrides);
+}
+
+(async () => {
+  const longNamed = "a".repeat(20) + "@" + "b".repeat(20) + ".example.org";
+
+  // 1. Cards: named address <=32 shows full address + ✓; >32 shows short key + tooltip; official takes priority.
+  const modelsRes = {
+    total: 3, limit: 24, offset: 0, server_time: 1750000100,
+    facets: { licenses: [], origins: [] },
+    items: [
+      mkModel({ repo: "org/named", npub: "npub1named1111111111111111111", publisher_nip05: "alice@example.org" }),
+      mkModel({ repo: "org/longnamed", npub: "npub1long22222222222222222222", publisher_nip05: longNamed }),
+      mkModel({ repo: "org/off", npub: "npub1offi33333333333333333333", publisher_official: true, publisher_nip05: "alice@example.org" }),
+    ],
+  };
+  const s1 = await runScenario("/models", (p) => (p.startsWith("/api/v1/models") ? modelsRes : null));
+  const pubLinks = findAll(s1.mainEl, (n) => n.tagName === "A" && String(n.attrs.href || "").startsWith("/publishers/"));
+  assert.strictEqual(pubLinks.length, 3);
+  assert.strictEqual(textOf(pubLinks[0]), "alice@example.org ✓");
+  assert.strictEqual(pubLinks[0].className, "pub-nip05");
+  assert(textOf(pubLinks[1]).includes("..."));
+  assert(!textOf(pubLinks[1]).includes(longNamed));
+  assert.strictEqual(pubLinks[1].getAttribute("title"), longNamed);
+  assert.strictEqual(textOf(pubLinks[2]), "ShardBee ✓");
+  assert.strictEqual(pubLinks[2].className, "pub-official");
+
+  // 2. Detail page: shows ✓ alice@example.org.
+  const detNamed = mkModel({ repo: "org/named", npub: "npub1named1111111111111111111", publisher_nip05: "alice@example.org" });
+  const s2 = await runScenario("/models/npub1named1111111111111111111/org/named", (p) => (p.startsWith("/api/v1/models/") ? detNamed : null));
+  const detLinks = findAll(s2.mainEl, (n) => n.tagName === "A" && n.className === "pub-nip05");
+  assert.strictEqual(detLinks.length, 1);
+  assert.strictEqual(textOf(detLinks[0]), "✓ alice@example.org");
+
+  // 3. Publisher page: full address in badge, title, and breadcrumb; old JS guard holds.
+  const ident = {
+    status: "nip05",
+    label: "alice@example.org",
+    domain: null,
+    nip05: "alice@example.org",
+    note: "example.org lists this publisher ID as alice. That doesn't tell you whether the models are safe or good.",
+  };
+  assert.strictEqual(ident.status === "nip05" && Boolean(ident.domain), false);
+  const pubResp = {
+    pubkey: "a".repeat(64),
+    npub: "npub1named1111111111111111111",
+    featured: false,
+    identity: ident,
+    identity_note: ident.note,
+    model_count: 1,
+    verified_model_count: 1,
+    bounty_count: 0,
+    active_bounty_count: 0,
+    models: [detNamed],
+    bounties: [],
+    server_time: 1750000100,
+  };
+  const s3 = await runScenario("/publishers/npub1named1111111111111111111", (p) => (p.startsWith("/api/v1/publishers/") ? pubResp : null));
+  assert.strictEqual(s3.doc.title, "alice@example.org — Publisher | ShardBee");
+  const nip05Badges = findAll(s3.mainEl, (n) => n.className === "badge badge-origin badge-origin-nip05");
+  assert.strictEqual(nip05Badges.length, 1);
+  assert.strictEqual(textOf(nip05Badges[0]), "alice@example.org");
+  assert.strictEqual(findAll(nip05Badges[0], (n) => n.className === "badge-seal").length, 1);
+  const bc = findAll(s3.mainEl, (n) => n.tagName === "NAV" && n.className === "breadcrumb")[0];
+  assert(bc && textOf(bc).includes("alice@example.org"), "breadcrumb missing named address: " + textOf(bc));
+
+  // 4. Publish page step 08 includes the exact named-address paragraph when domainChecks=1.
+  const s4 = await runScenario("/publish", () => null, { domainChecks: true });
+  assert(textOf(s4.mainEl).includes(namedPara), "publish page JS missing named-address paragraph");
+  console.log("NAMED_NIP05_DOM_OK");
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+    proc = subprocess.run(
+        [node, "-e", probe, str(js_path), named_para],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    assert "NAMED_NIP05_DOM_OK" in proc.stdout

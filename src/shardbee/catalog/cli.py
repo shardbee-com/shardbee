@@ -12,6 +12,7 @@ from collections.abc import Sequence
 from shardbee.bounty.donate_recipe import parse_public_verifiers_spec
 from shardbee.catalog.indexer import (
     DEFAULT_SYNC_INTERVAL_S,
+    LIVE_SMALL_RELEASE_MAX_BYTES,
     CatalogConfig,
     parse_pubkey_or_npub,
     parse_verified_creator,
@@ -275,6 +276,7 @@ def config_from_args(args: argparse.Namespace) -> CatalogConfig:
         metrics_dir=metrics_dir,
         verify_publisher_domains=bool(getattr(args, "verify_publisher_domains", False))
         and mode == "live",
+        small_release_max_bytes=LIVE_SMALL_RELEASE_MAX_BYTES if mode == "live" else None,
         allow_loopback=bool(args.allow_loopback),
         donation_publisher=donation_publisher,
         public_verifiers=public_verifiers,

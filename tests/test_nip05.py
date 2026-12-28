@@ -747,3 +747,63 @@ def test_fetch_name_error_class_table_complete(monkeypatch: pytest.MonkeyPatch) 
         assert res.pubkey is None, (exc_obj, res)
         assert res.error_class == expected_cls, (exc_obj, res)
         assert res.detail, (exc_obj, res)
+
+
+def test_parse_and_split_badge_claim_rules() -> None:
+    of_host = (urlsplit(constants.DEFAULT_OF_API).hostname or "").lower()
+    pf_host = (urlsplit(constants.DEFAULT_PF_API).hostname or "").lower()
+    assert of_host and pf_host
+    assert nip05.MAX_BADGE_NAME_LEN == 32
+
+    # Root claims: bare domain or _@domain normalize to bare domain
+    assert nip05.parse_badge_claim("example.org") == "example.org"
+    assert nip05.parse_badge_claim("Example.ORG") == "example.org"
+    assert nip05.parse_badge_claim("_@example.org") == "example.org"
+    assert nip05.parse_badge_claim("_@Example.ORG") == "example.org"
+    assert nip05.split_badge_claim("example.org") == ("_", "example.org")
+    assert nip05.split_badge_claim("_@example.org") == ("_", "example.org")
+
+    # Named claims: normalized to lowercase name@domain
+    assert nip05.parse_badge_claim("alice@example.org") == "alice@example.org"
+    assert nip05.parse_badge_claim("Alice@example.org") == "alice@example.org"
+    assert nip05.parse_badge_claim("Alice.Bob_1-2@Example.ORG") == "alice.bob_1-2@example.org"
+    assert nip05.split_badge_claim("alice@example.org") == ("alice", "example.org")
+
+    # Exact length boundary: 32 accepted, 33 rejected
+    name32 = "a" * 32
+    name33 = "a" * 33
+    assert nip05.parse_badge_claim(f"{name32}@example.org") == f"{name32}@example.org"
+    assert nip05.split_badge_claim(f"{name32}@example.org") == (name32, "example.org")
+    assert nip05.parse_badge_claim(f"{name33}@example.org") is None
+
+    # Refused names, refused/invalid domains, invalid characters, multiple @
+    for bad in (
+        "",
+        "@example.org",
+        "a@b@example.org",
+        "al ice@example.org",
+        "alice+1@example.org",
+        "alice/bob@example.org",
+        "ü@example.org",
+        "alice@localhost",
+        "alice@192.0.2.1",
+        "alice@shardbee.com",
+        "shardbee.com",
+        "_@shardbee.com",
+        f"alice@{of_host}",
+        f"alice@{pf_host}",
+        "shardbee@example.org",
+        "my-shardbee-1@example.org",
+        "SHARDBEE@example.org",
+        f"{of_host}@example.org",
+        f"x.{of_host}.y@example.org",
+        f"{pf_host}@example.org",
+        f"my.{pf_host}@example.org",
+        f"{name33}@example.org",
+    ):
+        assert nip05.parse_badge_claim(bad) is None, f"expected None for {bad!r}"
+        with pytest.raises(ValueError):
+            nip05.split_badge_claim(bad)
+
+    assert nip05.parse_badge_claim(None) is None  # type: ignore[arg-type]
+    assert nip05.parse_badge_claim(123) is None  # type: ignore[arg-type]

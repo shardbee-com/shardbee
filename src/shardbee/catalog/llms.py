@@ -61,6 +61,7 @@ def render_llms_txt(
                 f"- [Models]({base}/models): browse and filter releases",
                 f"- [Models that need seeders]({base}/needs-seeders): releases with 2 or fewer seeders {scope}",
                 f"- [Seeding bounties]({base}/bounties): sponsor-funded USDT and USDC offers",
+                f"- [Claim earnings]({base}/claim): check signed bounty earnings and claim from a browser wallet",
                 f"- [How to earn]({base}/bounties#how-to-earn): how enrollment and claims work",
                 f"- [Publish a model]({base}/publish): step-by-step guide",
                 f"- [Interop]({base}/interop): protocol, Hugging Face tools and mirrors",
@@ -72,13 +73,23 @@ def render_llms_txt(
                 "",
                 "JSON, no key needed. Fetch single records as needed. Please don't bulk-crawl `/api/`; robots.txt asks crawlers to stay out.",
                 "",
-                f"- [Model list]({base}/api/v1/models?limit=24): parameters q, origin, license, verified, live, fits_gb, max_seeders, sort, limit (max 100), offset",
+                f"- [Model list]({base}/api/v1/models?limit=24): parameters q, origin, license, verified, live, fits_gb, max_seeders, include_small, sort, limit (max 100), offset",
                 f"- [Catalog totals]({base}/api/v1/stats)",
                 f"- [Bounty list]({base}/api/v1/bounties?limit=24)",
+                "- Signed earnings for a payout address: `/api/v1/bounties?seeder_address={address}`",
                 "- Model detail: `/api/v1/models/{npub}/{repo}`",
                 "- Torrent file, when stored: `/api/v1/models/{npub}/{repo}/release.torrent`",
                 "",
                 "fits_gb=N keeps models whose smallest weight variant fits in about N GB of memory, with 15% added for overhead. It does not predict speed or context length.",
+                "Live discovery hides releases with a known size of 1 MiB or less by default (unknown-size and magnet-only releases remain shown). Pass include_small=true on /models or /api/v1/models to include them; exact model links and publisher pages stay available.",
+            )
+        ),
+        "\n".join(
+            (
+                "## Datasets",
+                "Datasets are listed separately from models at /datasets and /api/v1/datasets.",
+                "Row counts are ranges declared by the publisher.",
+                "ShardBee does not seed or fund datasets from independent publishers.",
             )
         ),
     ]
@@ -90,6 +101,10 @@ def render_llms_txt(
                     "## Feed",
                     "",
                     f"- [New releases (RSS)]({base}/feed.xml): torrent-checked releases up to 25 GB each by default; parameters q, origin, max_gb, limit (max 50)",
+                    f"- [New releases (Atom)]({base}/feed.atom): same items and parameters as the RSS feed",
+                    f"- [New releases (JSON Feed)]({base}/feed.json): same items and parameters as the RSS feed",
+                    "",
+                    "Feeds always hide releases with a known size of 1 MiB or less, even when max_gb=0.",
                 )
             )
         )

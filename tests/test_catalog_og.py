@@ -241,6 +241,21 @@ def test_card_fields_badge_creator_format_hostile_and_version_invariance() -> No
         )["fmt"]
         == ""
     )
+    # D3: .st (case-insensitive, mixed with .safetensors, and role fallback) maps to SAFETENSORS.
+    for st_files, exp_fmt in (
+        ([{"path": "weights/part-01.st", "role": "weights"}], "SAFETENSORS"),
+        ([{"path": "weights/PART-01.ST", "role": "weights"}], "SAFETENSORS"),
+        (
+            [
+                {"path": "a.safetensors", "role": "weights"},
+                {"path": "b.st", "role": "weights"},
+            ],
+            "SAFETENSORS",
+        ),
+        ([{"path": "weights/part-01.st"}], "SAFETENSORS"),
+        ([{"path": "a.st", "role": "weights"}, {"path": "b.gguf", "role": "weights"}], ""),
+    ):
+        assert og.card_fields({**base, "files": st_files})["fmt"] == exp_fmt
 
     # Hostile text: NFC, keep combining marks, strip control/bidi/openface.co, cap lengths
     f_hostile = og.card_fields(

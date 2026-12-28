@@ -17,26 +17,36 @@ from collections.abc import AsyncIterator, Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from typing import Any
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, urlencode, urlparse
 
 from aiohttp import web
 from aiohttp.web_log import AccessLogger
 
 from shardbee.bounty.donate_recipe import DonationRecipeError, parse_donation_choice
 from shardbee.catalog import og
-from shardbee.catalog.demo import demo_featured_pubkeys, seed_demo_indexer
+from shardbee.catalog.demo import (
+    demo_curators,
+    demo_featured_pubkeys,
+    demo_trusted_crawlers,
+    seed_demo_indexer,
+)
 from shardbee.catalog.domains import DomainVerifier
 from shardbee.catalog.downloads import VALID_ORIGINS
-from shardbee.catalog.feed import render_feed
+from shardbee.catalog.feed import render_atom, render_feed, render_json_feed
 from shardbee.catalog.identity import OFFICIAL_DOMAIN, nostr_json
 from shardbee.catalog.indexer import (
+    DATASET_FORMAT_LABELS,
     NEEDS_SEEDERS_MAX,
+    VALID_DATASET_FORMATS,
+    VALID_DATASET_SORTS,
     VALID_MODEL_SORTS,
     CatalogConfig,
     CatalogIndexer,
+    format_dataset_rows,
     open_catalog_store,
     parse_pubkey_or_npub,
     scrub_text,
+    strip_dataset_prefix,
     validate_catalog_repo_path,
     validate_public_url,
     validate_relay_urls,
@@ -50,13 +60,19 @@ from shardbee.catalog.scraper import (
 )
 from shardbee.constants import (
     APP_NAME,
+    DATASET_REPO_PREFIX,
     DEFAULT_NOSTR_RELAYS,
     PRIMARY_NOSTR_RELAY,
     PRIMARY_TRACKER_ANNOUNCE,
     ROLE_EXT,
     UNSPECIFIED_LICENSE,
 )
-from shardbee.evm import MAINNET_ESCROW_CHAIN_IDS, normalize_evm_address
+from shardbee.evm import (
+    MAINNET_ESCROW_CHAIN_IDS,
+    SHARDBEE_ESCROW_CONTRACT_ADDRESS,
+    is_zero_address,
+    normalize_evm_address,
+)
 from shardbee.licenses import UNSPECIFIED_LICENSE_LABEL, display_license_label
 from shardbee.nostr.keys import decode_nip19
 from shardbee.safety import SafetyError
@@ -71,6 +87,16 @@ CATALOG_WORKER_MAX_QUEUE = 32
 CATALOG_BUSY_RETRY_AFTER_S = 2
 _FEED_CACHE_MAX = 32
 _FEED_CACHE_TTL_S = 60.0
+_FEED_PATHS: dict[str, str] = {
+    "rss": "/feed.xml",
+    "atom": "/feed.atom",
+    "json": "/feed.json",
+}
+_FEED_CONTENT_TYPES: dict[str, str] = {
+    "rss": "application/rss+xml",
+    "atom": "application/atom+xml",
+    "json": "application/feed+json",
+}
 FAST_BACKFILL_SLEEP_S = 3.0
 
 CATALOG_CSP = (
@@ -101,6 +127,7 @@ _STATIC_ALLOWLIST: dict[str, tuple[str, str, str]] = {
     "catalog.css": ("shardbee.catalog", "catalog.css", "text/css; charset=utf-8"),
     "theme.js": ("shardbee.catalog", "theme.js", "application/javascript; charset=utf-8"),
     "donate.js": ("shardbee.catalog", "donate.js", "application/javascript; charset=utf-8"),
+    "claim.js": ("shardbee.catalog", "claim.js", "application/javascript; charset=utf-8"),
     "catalog.js": ("shardbee.catalog", "catalog.js", "application/javascript; charset=utf-8"),
     "share-tech-mono.woff2": ("shardbee.catalog", "share-tech-mono.woff2", "font/woff2"),
     "ibm-plex-mono-400.woff2": ("shardbee.catalog", "ibm-plex-mono-400.woff2", "font/woff2"),
@@ -305,6 +332,12 @@ def _render_shell(
         '\n  <link rel="alternate" type="application/rss+xml" '
         'title="ShardBee: new model releases" '
         f'href="{html.escape(feed_url, quote=True)}">'
+        '\n  <link rel="alternate" type="application/atom+xml" '
+        'title="ShardBee: new model releases (Atom)" '
+        f'href="{html.escape(f"{public_url}/feed.atom", quote=True)}">'
+        '\n  <link rel="alternate" type="application/feed+json" '
+        'title="ShardBee: new model releases (JSON Feed)" '
+        f'href="{html.escape(f"{public_url}/feed.json", quote=True)}">'
         if feed_url
         else ""
     )
@@ -363,7 +396,9 @@ def _render_shell(
         '        <nav class="nav-links" aria-label="Primary">\n'
         '          <a href="/" class="nav-link" data-nav="1" data-route="home">Overview</a>\n'
         '          <a href="/models" class="nav-link" data-nav="1" data-route="models">Models</a>\n'
+        '          <a href="/datasets" class="nav-link" data-nav="1" data-route="datasets">Datasets</a>\n'
         '          <a href="/bounties" class="nav-link" data-nav="1" data-route="bounties">Bounties</a>\n'
+        '          <a href="/claim" class="nav-link" data-nav="1" data-route="claim">Claim</a>\n'
         '          <a href="/publish" class="nav-link" data-nav="1" data-route="publish">Publish</a>\n'
         '          <a href="/interop" class="nav-link" data-nav="1" data-route="interop">Interop</a>\n'
         "        </nav>\n"
@@ -384,8 +419,10 @@ def _render_shell(
         f"<span>{footer_mode}</span>"
         f'<button type="button" id="network-toggle" class="footer-net-btn" aria-expanded="false" aria-controls="network-drawer">Network · {len(DEFAULT_NOSTR_RELAYS)} relays</button>'
         '<a href="/models" data-nav="1">Models</a>'
+        '<a href="/datasets" data-nav="1">Datasets</a>'
         '<a href="/needs-seeders" data-nav="1">Needs seeders</a>'
         '<a href="/bounties" data-nav="1">Bounties</a>'
+        '<a href="/claim" data-nav="1">Claim</a>'
         '<a href="/publish" data-nav="1">Publish</a>'
         '<a href="/interop" data-nav="1">Interop</a>'
         f"{footer_rss}"
@@ -398,6 +435,7 @@ def _render_shell(
         '  <template id="tpl-verified-check"><svg class="badge-seal" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><circle cx="8" cy="8" r="7" fill="currentColor" opacity="0.22"/><circle cx="8" cy="8" r="6.5" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M5 8.1l2 2.1 4.1-4.3" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg></template>\n'
         '  <template id="tpl-verified-creator"><svg class="badge-seal" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M8 1.2l1.8 1.4 2.3-.2.8 2.1 2 1.2-.5 2.3.5 2.3-2 1.2-.8 2.1-2.3-.2L8 14.8l-1.8-1.4-2.3.2-.8-2.1-2-1.2.5-2.3-.5-2.3 2-1.2.8-2.1 2.3.2Z" fill="currentColor" opacity="0.24" stroke="currentColor" stroke-width="1.15" stroke-linejoin="round"/><path d="M5.2 8.2l1.9 1.9 3.8-4" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/></svg></template>\n'
         f'  <script src="{_static_url("donate.js")}" defer></script>\n'
+        f'  <script src="{_static_url("claim.js")}" defer></script>\n'
         f'  <script src="{_static_url("catalog.js")}" defer></script>\n'
         "</body>\n"
         "</html>\n"
@@ -444,6 +482,12 @@ class CatalogServer:
             if config.mode == "demo"
             else config.featured_pubkeys
         )
+        trusted_crawlers = (
+            config.trusted_crawlers or demo_trusted_crawlers()
+            if config.mode == "demo"
+            else config.trusted_crawlers
+        )
+        curators = config.curators or demo_curators() if config.mode == "demo" else config.curators
         scrape_enabled = False if config.mode == "demo" else bool(config.scrape_enabled)
         validated_internal = (
             validate_internal_trackers(config.internal_trackers)
@@ -461,8 +505,8 @@ class CatalogServer:
             featured_pubkeys=featured,
             ignored_pubkeys=config.ignored_pubkeys,
             verified_creators=config.verified_creators,
-            trusted_crawlers=config.trusted_crawlers,
-            curators=config.curators,
+            trusted_crawlers=trusted_crawlers,
+            curators=curators,
             torrent_blob_dir=None if config.mode == "demo" else config.torrent_blob_dir,
             official_registry_path=config.official_registry_path,
             scrape_enabled=scrape_enabled,
@@ -475,6 +519,9 @@ class CatalogServer:
             metrics_dir=None if config.mode == "demo" else config.metrics_dir,
             verify_publisher_domains=(
                 False if config.mode == "demo" else bool(config.verify_publisher_domains)
+            ),
+            small_release_max_bytes=(
+                None if config.mode == "demo" else config.small_release_max_bytes
             ),
             allow_loopback=config.allow_loopback,
             relay_timeout_s=config.relay_timeout_s,
@@ -501,9 +548,9 @@ class CatalogServer:
         )
         self._owns_store = store is None
         self._clock = clock
-        self._feed_cache: OrderedDict[tuple[str, str, int, int], tuple[int, float, bytes]] = (
-            OrderedDict()
-        )
+        self._feed_cache: OrderedDict[
+            tuple[str, str, str, int, int], tuple[int, float, bytes, str]
+        ] = OrderedDict()
         self.store = (
             store
             if store is not None
@@ -622,6 +669,8 @@ class CatalogServer:
         elif req.path.startswith(("/static/", "/og/")) or req.path in (
             "/robots.txt",
             "/feed.xml",
+            "/feed.atom",
+            "/feed.json",
             "/llms.txt",
         ):
             resp = web.Response(text=message, status=status, content_type="text/plain")
@@ -711,6 +760,8 @@ class CatalogServer:
         app.router.add_get("/robots.txt", self._handle_robots)
         app.router.add_get("/sitemap.xml", self._handle_sitemap)
         app.router.add_get("/feed.xml", self._handle_feed)
+        app.router.add_get("/feed.atom", self._handle_feed_atom)
+        app.router.add_get("/feed.json", self._handle_feed_json)
         app.router.add_get("/llms.txt", self._handle_llms_txt)
         app.router.add_get("/.well-known/nostr.json", self._handle_nostr_json)
         app.router.add_get("/favicon.ico", self._handle_root_favicon)
@@ -718,6 +769,7 @@ class CatalogServer:
         app.router.add_get("/static/{name}", self._handle_static)
         app.router.add_get("/static/{tail:.+}", self._handle_static_404)
         app.router.add_get("/og/models/{npub}/{rev}/{tail:.+}", self._handle_model_og)
+        app.router.add_get("/og/datasets/{npub}/{rev}/{tail:.+}", self._handle_dataset_og)
 
         # JSON API v1 routes (register /latest and /release.torrent BEFORE greedy model detail route!)
         app.router.add_get("/api/v1/stats", self._api_stats)
@@ -727,6 +779,11 @@ class CatalogServer:
             "/api/v1/models/{npub}/{repo:.+}/release.torrent", self._api_model_torrent
         )
         app.router.add_get("/api/v1/models/{npub}/{repo:.+}", self._api_model_detail)
+        app.router.add_get("/api/v1/datasets", self._api_datasets)
+        app.router.add_get(
+            "/api/v1/datasets/{npub}/{name:.+}/release.torrent", self._api_dataset_torrent
+        )
+        app.router.add_get("/api/v1/datasets/{npub}/{name:.+}", self._api_dataset_detail)
         app.router.add_get("/api/v1/torrents/{name}", self._api_torrent_blob)
         app.router.add_get("/api/v1/bounties", self._api_bounties)
         app.router.add_get("/api/v1/bounties/{bounty_id}", self._api_bounty_detail)
@@ -737,9 +794,12 @@ class CatalogServer:
         app.router.add_get("/", self._html_home)
         app.router.add_get("/models", self._html_models)
         app.router.add_get("/models/{npub}/{repo:.+}", self._html_model_detail)
+        app.router.add_get("/datasets", self._html_datasets)
+        app.router.add_get("/datasets/{npub}/{name:.+}", self._html_dataset_detail)
         app.router.add_get("/needs-seeders", self._html_needs_seeders)
         app.router.add_get("/bounties", self._html_bounties)
         app.router.add_get("/bounties/{bounty_id}", self._html_bounty_detail)
+        app.router.add_get("/claim", self._html_claim)
         app.router.add_get("/earn", self._handle_earn_redirect)
         app.router.add_get("/publish", self._html_publish)
         app.router.add_get("/publishers/{npub}", self._html_publisher)
@@ -857,7 +917,10 @@ class CatalogServer:
                 if not was_ready and self.indexer.is_ready() and self._scrape_trigger is not None:
                     self._scrape_trigger.set()
                 base = max(1.0, float(self.config.sync_interval_s))
-                if sync_res is not None and sync_res.backfill_pending and sync_res.made_progress:
+                if sync_res is not None and (
+                    (sync_res.backfill_pending and sync_res.made_progress)
+                    or (sync_res.voucher_backfill_pending and sync_res.voucher_made_progress)
+                ):
                     sleep_s = min(float(FAST_BACKFILL_SLEEP_S), base)
                 else:
                     jitter = random.uniform(0.0, min(30.0, base * 0.1))
@@ -935,21 +998,44 @@ class CatalogServer:
         urls: list[tuple[str, str | None]] = [
             (f"{base}/", None),
             (f"{base}/models", None),
+            (f"{base}/datasets", None),
             (f"{base}/needs-seeders", None),
             (f"{base}/bounties", None),
+            (f"{base}/claim", None),
             (f"{base}/publish", None),
             (f"{base}/interop", None),
         ]
-        models_items, bounties_items = await self._run_work(
-            lambda: (
+
+        def _load_sitemap() -> tuple[
+            list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]
+        ]:
+            ds_items: list[dict[str, Any]] = []
+            for off in range(0, 500, 100):
+                page = self.indexer.list_datasets(limit=100, offset=off)["items"]
+                ds_items.extend(page)
+                if len(page) < 100:
+                    break
+            return (
                 self.indexer.list_models(limit=500)["items"],
+                ds_items,
                 self.indexer.list_bounties(limit=200)["items"],
             )
-        )
+
+        models_items, datasets_items, bounties_items = await self._run_work(_load_sitemap)
         for m in models_items:
             segs = [quote(s, safe="") for s in m["repo"].split("/")]
             loc = f"{base}/models/{quote(m['npub'], safe='')}/{'/'.join(segs)}"
             ts = m.get("updated_at") or m.get("created_at")
+            lastmod = (
+                datetime.fromtimestamp(int(ts), tz=UTC).strftime("%Y-%m-%d")
+                if isinstance(ts, (int, float)) and ts > 0
+                else None
+            )
+            urls.append((loc, lastmod))
+        for d in datasets_items:
+            segs = [quote(s, safe="") for s in d["name"].split("/")]
+            loc = f"{base}/datasets/{quote(d['npub'], safe='')}/{'/'.join(segs)}"
+            ts = d.get("updated_at")
             lastmod = (
                 datetime.fromtimestamp(int(ts), tz=UTC).strftime("%Y-%m-%d")
                 if isinstance(ts, (int, float)) and ts > 0
@@ -982,7 +1068,59 @@ class CatalogServer:
             headers={"Cache-Control": "public, max-age=300"},
         )
 
-    async def _handle_feed(self, req: web.Request) -> web.Response:
+    @staticmethod
+    def _build_feed_self_url(
+        public_url: str,
+        fmt: str,
+        *,
+        q: str,
+        origin: str,
+        max_gb: int,
+        limit: int,
+    ) -> str:
+        base = public_url.rstrip("/")
+        path = _FEED_PATHS[fmt]
+        qs_items: list[tuple[str, str]] = []
+        if q:
+            qs_items.append(("q", q))
+        if origin:
+            qs_items.append(("origin", origin))
+        if max_gb != 25:
+            qs_items.append(("max_gb", str(max_gb)))
+        if limit != 20:
+            qs_items.append(("limit", str(limit)))
+        if not qs_items:
+            return f"{base}{path}"
+        return f"{base}{path}?{urlencode(qs_items)}"
+
+    @staticmethod
+    def _feed_response(req: web.Request, *, fmt: str, body: bytes, etag_token: str) -> web.Response:
+        headers = {
+            "Cache-Control": "public, max-age=60",
+            "ETag": f'"{etag_token}"',
+        }
+        if req.headers.get("If-None-Match", "").strip() == "*":
+            return web.Response(status=304, headers=headers)
+        try:
+            inm = req.if_none_match
+        except ValueError:
+            inm = None
+        if inm and any(tag.value == etag_token for tag in inm):
+            return web.Response(status=304, headers=headers)
+        return web.Response(
+            body=body,
+            content_type=_FEED_CONTENT_TYPES[fmt],
+            charset="utf-8",
+            headers=headers,
+        )
+
+    async def _handle_feed_atom(self, req: web.Request) -> web.Response:
+        return await self._handle_feed(req, fmt="atom")
+
+    async def _handle_feed_json(self, req: web.Request) -> web.Response:
+        return await self._handle_feed(req, fmt="json")
+
+    async def _handle_feed(self, req: web.Request, *, fmt: str = "rss") -> web.Response:
         if self.config.mode == "demo" or not self.config.public_url:
             return self._error_response(req, 404, "not found")
         q = scrub_text(req.query.get("q", ""), max_len=200)
@@ -996,39 +1134,50 @@ class CatalogServer:
         if err or limit is None:
             return self._error_response(req, 400, err or "invalid limit")
 
-        cache_key = (q, origin, max_gb, limit)
+        cache_key = (fmt, q, origin, max_gb, limit)
         ingest_gen = self.indexer.home_cache_key()[0]
         now_ts = float(self._clock())
         cached = self._feed_cache.get(cache_key)
         if cached is not None:
-            c_gen, c_exp, c_body = cached
+            c_gen, c_exp, c_body, c_etag = cached
             if c_gen == ingest_gen and now_ts < c_exp:
                 self._feed_cache.move_to_end(cache_key)
-                return web.Response(
-                    body=c_body,
-                    content_type="application/rss+xml",
-                    charset="utf-8",
-                    headers={"Cache-Control": "public, max-age=60"},
-                )
+                return self._feed_response(req, fmt=fmt, body=c_body, etag_token=c_etag)
 
         items = await self._run_work(
             self.indexer.list_feed_items, q=q, origin=origin, max_gb=max_gb, limit=limit
         )
-        body = render_feed(public_url=self.config.public_url, items=items, max_gb=max_gb)
+        if fmt == "rss":
+            body = render_feed(public_url=self.config.public_url, items=items, max_gb=max_gb)
+        else:
+            self_url = self._build_feed_self_url(
+                self.config.public_url, fmt, q=q, origin=origin, max_gb=max_gb, limit=limit
+            )
+            if fmt == "atom":
+                body = render_atom(
+                    public_url=self.config.public_url,
+                    self_url=self_url,
+                    items=items,
+                    max_gb=max_gb,
+                )
+            else:
+                body = render_json_feed(
+                    public_url=self.config.public_url,
+                    self_url=self_url,
+                    items=items,
+                    max_gb=max_gb,
+                )
+        etag_token = hashlib.sha256(body).hexdigest()[:32]
         self._feed_cache[cache_key] = (
             ingest_gen,
             float(self._clock()) + _FEED_CACHE_TTL_S,
             body,
+            etag_token,
         )
         self._feed_cache.move_to_end(cache_key)
         while len(self._feed_cache) > _FEED_CACHE_MAX:
             self._feed_cache.popitem(last=False)
-        return web.Response(
-            body=body,
-            content_type="application/rss+xml",
-            charset="utf-8",
-            headers={"Cache-Control": "public, max-age=60"},
-        )
+        return self._feed_response(req, fmt=fmt, body=body, etag_token=etag_token)
 
     async def _handle_llms_txt(self, req: web.Request) -> web.Response:
         if self.config.mode == "demo":
@@ -1124,6 +1273,40 @@ class CatalogServer:
             headers={"Content-Type": "image/png", "Cache-Control": "no-store"},
         )
 
+    async def _handle_dataset_og(self, req: web.Request) -> web.Response:
+        pk = _decode_npub_param(req.match_info.get("npub", ""))
+        rev = req.match_info.get("rev", "")
+        tail = req.match_info.get("tail", "")
+        if pk is None or not _HEX40_RE.match(rev) or not tail.endswith(".png"):
+            return self._error_response(req, 404, "not found")
+        name = tail[:-4]
+        try:
+            self._validate_dataset_name(name)
+        except (ValueError, SafetyError):
+            return self._error_response(req, 404, "not found")
+        meta = await self._run_work(self.indexer.get_dataset_og_meta, pk, name, rev=rev)
+        if meta is None:
+            return self._error_response(req, 404, "not found")
+        if og.available():
+            fields = og.card_fields(meta)
+            expected_v = og.card_version(fields)
+            cache_key = f"ds:{pk}:{meta['revision']}:{name}:{expected_v}"
+            png = await self._og_cache.get_or_render(
+                cache_key, functools.partial(og.render_card, fields)
+            )
+            if png is not None:
+                return web.Response(
+                    body=png,
+                    headers={
+                        "Content-Type": "image/png",
+                        "Cache-Control": "public, max-age=300",
+                    },
+                )
+        return web.Response(
+            body=og.fallback_bytes(),
+            headers={"Content-Type": "image/png", "Cache-Control": "no-store"},
+        )
+
     # --- JSON API v1 handlers (strictly read-only) ---
 
     async def _api_stats(self, _req: web.Request) -> web.Response:
@@ -1162,6 +1345,10 @@ class CatalogServer:
         live, err = _parse_bool_param(req.query, "live")
         if err:
             return self._error_response(req, 400, err)
+        include_small, err = _parse_bool_param(req.query, "include_small")
+        if err:
+            return self._error_response(req, 400, err)
+        include_small_val = bool(include_small)
         raw_fits, err = _parse_int_param(req.query, "fits_gb", default=0, lo=1, hi=1024)
         if err or raw_fits is None:
             return self._error_response(req, 400, err or "invalid fits_gb")
@@ -1190,6 +1377,7 @@ class CatalogServer:
             and live is None
             and fits_gb is None
             and max_seeders is None
+            and not include_small_val
             and sort == "live_first"
             and limit == 6
             and offset == 0
@@ -1209,6 +1397,7 @@ class CatalogServer:
             and live is None
             and fits_gb is None
             and max_seeders == NEEDS_SEEDERS_MAX
+            and not include_small_val
             and sort == "needs_seeders"
             and limit == 3
             and offset == 0
@@ -1231,6 +1420,7 @@ class CatalogServer:
                 max_seeders=max_seeders,
                 sort=sort,
                 featured_only=bool(featured),
+                include_small=include_small_val,
                 limit=limit,
                 offset=offset,
             )
@@ -1280,17 +1470,28 @@ class CatalogServer:
         sha64 = name[:-8]
         if not _HEX64_RE.match(sha64):
             return self._error_response(req, 404, "torrent not found")
-        raw = await self._run_work(self.indexer.get_torrent_blob_by_sha, sha64)
+        raw, is_ds = await self._run_work(
+            lambda: (
+                self.indexer.get_torrent_blob_by_sha(sha64),
+                self.indexer.is_dataset_torrent_sha(sha64),
+            )
+        )
         if raw is None:
             return self._error_response(req, 404, "torrent not found")
-        if req.method == "GET" and "Range" not in req.headers and self.metrics is not None:
+        if (
+            not is_ds
+            and req.method == "GET"
+            and "Range" not in req.headers
+            and self.metrics is not None
+        ):
             self.metrics.record_torrent_get(sha64)
+        cc = "public, max-age=30" if is_ds else "public, max-age=31536000, immutable"
         return web.Response(
             body=raw,
             headers={
                 "Content-Type": "application/x-bittorrent",
                 "Content-Disposition": f'attachment; filename="{sha64[:12]}.torrent"',
-                "Cache-Control": "public, max-age=31536000, immutable",
+                "Cache-Control": cc,
             },
         )
 
@@ -1311,7 +1512,107 @@ class CatalogServer:
             return self._error_response(req, 404, "model not found")
         return web.json_response(detail)
 
+    @staticmethod
+    def _validate_dataset_name(name: str) -> list[str]:
+        segs = validate_catalog_repo_path(name)
+        validate_catalog_repo_path(f"{DATASET_REPO_PREFIX}{name}")
+        return segs
+
+    async def _api_datasets(self, req: web.Request) -> web.Response:
+        q = scrub_text(req.query.get("q", ""), max_len=200)
+        fmt = req.query.get("format", "").strip().lower()
+        if fmt and fmt not in VALID_DATASET_FORMATS:
+            return self._error_response(req, 400, "invalid format filter")
+        lic = scrub_text(req.query.get("license", ""), max_len=128)
+        if lic.lower() == UNSPECIFIED_LICENSE_LABEL.lower():
+            lic = UNSPECIFIED_LICENSE
+        sort = req.query.get("sort", "newest").strip().lower() or "newest"
+        if sort not in VALID_DATASET_SORTS:
+            return self._error_response(req, 400, "invalid sort parameter")
+        limit, err = _parse_int_param(req.query, "limit", default=DEFAULT_LIMIT, lo=1, hi=MAX_LIMIT)
+        if err or limit is None:
+            return self._error_response(req, 400, err or "invalid limit")
+        offset, err = _parse_int_param(req.query, "offset", default=0, lo=0, hi=MAX_OFFSET)
+        if err or offset is None:
+            return self._error_response(req, 400, err or "invalid offset")
+        return web.json_response(
+            await self._run_work(
+                self.indexer.list_datasets,
+                q=q,
+                dataset_format=fmt,
+                license_filter=lic,
+                sort=sort,
+                limit=limit,
+                offset=offset,
+                include_facets=True,
+            )
+        )
+
+    async def _api_dataset_torrent(self, req: web.Request) -> web.Response:
+        pk = _decode_npub_param(req.match_info.get("npub", ""))
+        name = req.match_info.get("name", "")
+        if pk is None:
+            return self._error_response(req, 404, "torrent not available")
+        try:
+            self._validate_dataset_name(name)
+        except (ValueError, SafetyError):
+            return self._error_response(req, 404, "torrent not available")
+        rev = req.query.get("rev", "").strip() or None
+        if rev is not None and len(rev) > 128:
+            return self._error_response(req, 400, "invalid rev parameter")
+        result = await self._run_work(self.indexer.get_dataset_torrent, pk, name, rev=rev)
+        if result is None:
+            return self._error_response(req, 404, "torrent not available")
+        raw, filename, _sha = result
+        return web.Response(
+            body=raw,
+            headers={
+                "Content-Type": "application/x-bittorrent",
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                "Cache-Control": "public, max-age=30",
+            },
+        )
+
+    async def _api_dataset_detail(self, req: web.Request) -> web.Response:
+        pk = _decode_npub_param(req.match_info.get("npub", ""))
+        name = req.match_info.get("name", "")
+        if pk is None:
+            return self._error_response(req, 404, "dataset not found")
+        try:
+            self._validate_dataset_name(name)
+        except (ValueError, SafetyError):
+            return self._error_response(req, 404, "dataset not found")
+        rev = req.query.get("rev", "").strip() or None
+        if rev is not None and len(rev) > 128:
+            return self._error_response(req, 400, "invalid rev parameter")
+        detail = await self._run_work(self.indexer.get_dataset, pk, name, rev=rev)
+        if detail is None:
+            return self._error_response(req, 404, "dataset not found")
+        return web.json_response(detail)
+
     async def _api_bounties(self, req: web.Request) -> web.Response:
+        if "seeder_address" in req.query:
+            vals = req.query.getall("seeder_address")
+            if len(vals) != 1 or not vals[0].strip():
+                return self._error_response(req, 400, "seeder_address must be given exactly once")
+            if any(k != "seeder_address" for k in req.query):
+                return self._error_response(
+                    req, 400, "seeder_address cannot be combined with other filters"
+                )
+            try:
+                seeder_addr = normalize_evm_address(vals[0], require_checksum_if_mixed=True)
+            except ValueError:
+                return self._error_response(req, 400, "invalid seeder_address")
+            if (
+                is_zero_address(seeder_addr)
+                or seeder_addr.lower() == SHARDBEE_ESCROW_CONTRACT_ADDRESS.lower()
+            ):
+                return self._error_response(req, 400, "seeder_address cannot receive claims")
+            resp = web.json_response(
+                await self._run_work(self.indexer.list_seeder_claims, seeder_addr)
+            )
+            resp.headers["Cache-Control"] = "no-store"
+            return resp
         status = req.query.get("status", "").strip().lower()
         if status and status not in _VALID_BOUNTY_STATUSES:
             return self._error_response(req, 400, "invalid status filter")
@@ -1469,7 +1770,7 @@ class CatalogServer:
                     feat = self.indexer.list_models(sort="live_first", limit=6)["items"]
                 bnt = (
                     self.indexer.list_bounties(limit=4)["items"]
-                    if st.get("bounties", 0) > 0
+                    if st.get("all_bounties", st.get("bounties", 0)) > 0
                     else []
                 )
                 return st, lat, feat, bnt
@@ -1552,12 +1853,23 @@ class CatalogServer:
                 f'<span data-metric-slot="downloads">Open network · {relays_n} relays</span>'
             )
         bounties_section = f"<h2>Seeding Bounties</h2><ul>{b_items}</ul>" if b_items else ""
+        ds_n = int(stats.get("datasets") or 0)
+        ds_home_line = (
+            '<p><a href="/datasets">Browse datasets →</a></p>'
+            if ds_n == 0
+            else (
+                '<p>1 dataset · <a href="/datasets">Browse datasets →</a></p>'
+                if ds_n == 1
+                else f'<p>{ds_n} datasets · <a href="/datasets">Browse datasets →</a></p>'
+            )
+        )
         ns = (
             f"<h1>{_esc_line(APP_NAME)} — Open-Weight Models Nobody Can Take Down.</h1>"
             "<p>Download Open-Weight AI models in one click with any BitTorrent app or with "
             "Hugging Face tools — with no central gatekeeper. Each publisher signs its release information, "
             "so you can check where it came from.</p>"
             f"<p>{' · '.join(stat_parts)}.</p>"
+            f"{ds_home_line}"
             f"<h2>Latest Added</h2><ul>{''.join(latest_rows) or '<li>No models indexed yet.</li>'}</ul>"
             f"<h2>Featured Open-Weight Models</h2><ul>{m_items or '<li>No models indexed yet.</li>'}</ul>"
             '<p><a href="/models">Browse all models</a> · '
@@ -1599,8 +1911,13 @@ class CatalogServer:
             domain_checks=self.config.verify_publisher_domains,
         )
 
-    async def _html_models(self, _req: web.Request) -> web.Response:
-        res = await self._run_work(self.indexer.list_models, sort="added", limit=24)
+    async def _html_models(self, req: web.Request) -> web.Response:
+        include_small, err = _parse_bool_param(req.query, "include_small")
+        if err:
+            return self._error_response(req, 400, err)
+        res = await self._run_work(
+            self.indexer.list_models, sort="added", limit=24, include_small=bool(include_small)
+        )
         rows = "".join(
             f"<li>{'[NEW] ' if m.get('is_new') else ''}"
             f'<a href="{self._model_path(m["npub"], m["repo"])}">'
@@ -1843,14 +2160,11 @@ class CatalogServer:
             )
             donations_html = f'<h2 id="sponsor">Keep this model seeded (Donations)</h2>{don_list_html}{don_cta_html}'
         new_sfx = " [NEW]" if detail.get("is_new") else ""
+        pub_claim = detail.get("publisher_domain") or detail.get("publisher_nip05")
         pub_link_text = (
             f"✓ ShardBee (official) · {OFFICIAL_DOMAIN}"
             if detail.get("publisher_official")
-            else (
-                f"✓ {_esc_line(detail['publisher_domain'])}"
-                if detail.get("publisher_domain")
-                else _esc_line(detail["npub"])
-            )
+            else (f"✓ {_esc_line(pub_claim)}" if pub_claim else _esc_line(detail["npub"]))
         )
         ns = (
             f"<h1>{_esc_line(detail['repo'])}{new_sfx}</h1>"
@@ -1923,6 +2237,182 @@ class CatalogServer:
             domain_checks=self.config.verify_publisher_domains,
         )
 
+    @staticmethod
+    def _dataset_path(npub: str, name: str) -> str:
+        return f"/datasets/{quote(npub, safe='')}/{'/'.join(quote(s, safe='') for s in name.split('/'))}"
+
+    async def _html_datasets(self, _req: web.Request) -> web.Response:
+        res = await self._run_work(self.indexer.list_datasets, sort="newest", limit=24)
+        rows = []
+        for d in res["items"]:
+            fmt_lbl = DATASET_FORMAT_LABELS.get(d["format"], "Mixed")
+            rows_lbl = format_dataset_rows(d.get("rows_declared"))
+            rows_txt = f"{rows_lbl} (declared by publisher)" if rows_lbl else "—"
+            seeders_txt = str(d["seeders"]) if d.get("seeders_known") else "—"
+            pub = d["publisher"]
+            pub_txt = f"{pub['label']} · {pub['domain']}" if pub.get("domain") else pub["label"]
+            rows.append(
+                f'<li><a href="{self._dataset_path(d["npub"], d["name"])}">{_esc_line(d["name"])}</a> · '
+                f"{_esc_line(fmt_lbl)} · Rows: {_esc_line(rows_txt)} · {_fmt_bytes(d['total_bytes'])} · "
+                f"License: {_esc_line(display_license_label(d['license']))} · Seeders: {_esc_line(seeders_txt)} · "
+                f"{_esc_line(pub_txt)}{' · Torrent checked' if d.get('torrent_checked') else ''}</li>"
+            )
+        ns = (
+            "<h1>Datasets</h1>"
+            "<p>Data for training and testing AI, shared over BitTorrent. Each release is signed by its publisher.</p>"
+            + (f"<ul>{''.join(rows)}</ul>" if rows else "<p>No datasets yet.</p>")
+        )
+        return _render_shell(
+            title=f"Datasets | {BRAND_NAME}",
+            description="Browse datasets shared over BitTorrent. Each release is signed by its publisher.",
+            route="datasets",
+            mode=self.config.mode,
+            canonical=_canonical_url(self.config.public_url, ["datasets"]),
+            public_url=self.config.public_url,
+            noscript_html=ns,
+            domain_checks=self.config.verify_publisher_domains,
+        )
+
+    async def _html_dataset_detail(self, req: web.Request) -> web.Response:
+        pk, name = (
+            _decode_npub_param(req.match_info.get("npub", "")),
+            req.match_info.get("name", ""),
+        )
+        if pk is None:
+            return self._error_response(req, 404, "Dataset not found")
+        try:
+            name_segs = self._validate_dataset_name(name)
+        except (ValueError, SafetyError):
+            return self._error_response(req, 404, "Dataset not found")
+        rev = req.query.get("rev", "").strip() or None
+        if rev is not None and len(rev) > 128:
+            return self._error_response(req, 400, "invalid rev parameter")
+        detail = await self._run_work(self.indexer.get_dataset, pk, name, rev=rev)
+        if detail is None:
+            return self._error_response(req, 404, "Dataset not found")
+        fmt_lbl = DATASET_FORMAT_LABELS.get(detail["format"], "Mixed")
+        size_txt, lic_label = (
+            _fmt_bytes(detail["total_bytes"]),
+            display_license_label(detail["license"]),
+        )
+        rows_lbl = format_dataset_rows(detail.get("rows_declared"))
+        rows_txt = f"{rows_lbl} (declared by publisher)" if rows_lbl else "—"
+        seeders_txt = str(detail["seeders"]) if detail.get("seeders_known") else "—"
+        pub = detail["publisher"]
+        pub_txt = f"{pub['label']} · {pub['domain']}" if pub.get("domain") else pub["label"]
+        notices: list[str] = []
+        if pub.get("independent"):
+            notices.append(
+                "<p>Published by an independent publisher. ShardBee doesn&#x27;t seed or fund this dataset.</p>"
+            )
+        if detail.get("swarm_status") == "no_peers":
+            notices.append(
+                "<p>The trackers we checked reported no seeders. Your torrent app may have trouble downloading this dataset.</p>"
+            )
+        sk = detail.get("files_not_included") or {}
+        sk_n, sk_b = int(sk.get("files") or 0), int(sk.get("bytes") or 0)
+        if sk_n > 0:
+            lead = "1 file is" if sk_n == 1 else f"{sk_n} files are"
+            notices.append(
+                f"<p>The publisher&#x27;s signed release says {lead} not included ({_fmt_bytes(sk_b)}). "
+                "ShardBee doesn&#x27;t accept some file types, empty data files, or oversized documentation and configuration files.</p>"
+            )
+        if self.config.mode == "demo":
+            dl_html = "<p><em>Sample data — no live swarm in demo mode.</em></p>"
+        else:
+            dl_parts = (
+                [
+                    f'<p><a href="{html.escape(detail["magnet"], quote=True)}">Open magnet link</a></p>'
+                ]
+                if detail.get("magnet")
+                else []
+            )
+            if detail.get("torrent_url"):
+                dl_parts.append(
+                    f'<p><a href="{html.escape(detail["torrent_url"], quote=True)}">Download .torrent</a></p>'
+                )
+            dl_html = "".join(dl_parts)
+        snippet_html = (
+            "<h2>Load in Python</h2><p>After downloading, use the folder that the command prints.</p>"
+            f"<pre><code>{html.escape(detail['load_snippet'], quote=True)}</code></pre>"
+            if detail.get("load_snippet")
+            else ""
+        )
+        files_html = "".join(
+            f"<li><code>{_esc_line(f['path'])}</code> · {_esc_line(f['role'])} · {_fmt_bytes(f['size'])}</li>"
+            for f in detail.get("files") or []
+        )
+        revs_html = "".join(
+            f"<li><code>{_esc_line(r['revision'])}</code></li>"
+            for r in detail.get("revisions") or []
+        )
+        ns = (
+            f"<h1>{_esc_line(detail['name'])}</h1>"
+            f"<p>Format: {_esc_line(fmt_lbl)} · Rows: {_esc_line(rows_txt)} · Size: {_esc_line(size_txt)} · "
+            f"License: {_esc_line(lic_label)} · Seeders: {_esc_line(seeders_txt)} · "
+            f'Publisher: <a href="/publishers/{quote(detail["npub"], safe="")}">{_esc_line(pub_txt)}</a>'
+            f"{' · Torrent checked' if detail.get('torrent_checked') else ''}</p>"
+            + (
+                f"<p>{_esc_line(detail['summary'], max_len=500)}</p>"
+                if detail.get("summary")
+                else ""
+            )
+            + "".join(notices)
+            + dl_html
+            + f"<h2>Download with ShardBee</h2><pre><code>{_esc_line(detail['pull_command'], max_len=400)}</code></pre>"
+            + snippet_html
+            + f"<h2>Files ({detail['file_count']})</h2><ul>{files_html}</ul>"
+            + f"<h2>Revisions</h2><ul>{revs_html}</ul>"
+        )
+        desc = f"{detail['name']}: {fmt_lbl} dataset, {size_txt}. License: {lic_label}. Download it over BitTorrent."
+        ds_canon = _canonical_url(self.config.public_url, ["datasets", detail["npub"], *name_segs])
+        ds_ld: dict[str, Any] = {
+            "@context": "https://schema.org",
+            "@type": "Dataset",
+            "name": detail["name"],
+            "description": desc,
+            "license": lic_label,
+            "creator": {"@type": "Person", "identifier": detail["npub"]},
+            "size": size_txt,
+        }
+        if isinstance(upd := detail.get("updated_at"), int) and 0 < upd <= 253_402_300_799:
+            ds_ld["dateModified"] = datetime.fromtimestamp(upd, tz=UTC).strftime("%Y-%m-%d")
+        if ds_canon:
+            ds_ld["url"] = ds_canon
+        if detail.get("torrent_url"):
+            t_url = (
+                f"{self.config.public_url}{detail['torrent_url']}"
+                if self.config.public_url
+                else detail["torrent_url"]
+            )
+            ds_ld["distribution"] = {
+                "@type": "DataDownload",
+                "encodingFormat": "application/x-bittorrent",
+                "contentUrl": t_url,
+                "contentSize": size_txt,
+            }
+        og_image: tuple[str, str] | None = None
+        if og.available():
+            fields = og.card_fields(detail)
+            ver = og.card_version(fields)
+            enc_name = "/".join(quote(s, safe="") for s in name_segs)
+            og_image = (
+                f"/og/datasets/{quote(detail['npub'], safe='')}/{quote(detail['revision'], safe='')}/{enc_name}.png?v={ver}",
+                f"{fields['repo']} dataset on {BRAND_NAME} — {fields['size']}, {fields['license']}",
+            )
+        return _render_shell(
+            title=f"{detail['name']} dataset | {BRAND_NAME}",
+            description=desc,
+            route="dataset-detail",
+            mode=self.config.mode,
+            canonical=ds_canon,
+            public_url=self.config.public_url,
+            json_ld=ds_ld,
+            og_image=og_image,
+            noscript_html=ns,
+            domain_checks=self.config.verify_publisher_domains,
+        )
+
     async def _html_bounties(self, _req: web.Request) -> web.Response:
         res = await self._run_work(self.indexer.list_bounties, status="active", limit=24)
         app_esc = html.escape(APP_NAME, quote=True)
@@ -1957,7 +2447,7 @@ class CatalogServer:
             f"<li>Check the bounty is funded and sign up: <code>{app_esc} escrow status &lt;bounty_id&gt; --rpc-url &lt;your-rpc-url&gt;</code> "
             f"and <code>{app_esc} bounty enroll &lt;bounty_id&gt; --endpoint &lt;public-ip:6881&gt; --payout-address &lt;your-evm-address&gt; --rpc-url &lt;your-rpc-url&gt;</code>.</li>"
             f"<li>Leave the checker running to pass checks: <code>{app_esc} bounty serve &lt;bounty_id&gt; --watch</code>.</li>"
-            f"<li>Prepare your claim in a separate terminal: <code>{app_esc} bounty claim &lt;bounty_id&gt; --rpc-url &lt;your-rpc-url&gt;</code>.</li>"
+            f'<li>Claim in your browser at <a href="/claim">Claim your earnings</a>, or prepare your claim in a separate terminal: <code>{app_esc} bounty claim &lt;bounty_id&gt; --rpc-url &lt;your-rpc-url&gt;</code>.</li>'
             "<li>Submit your claim transaction before the deadline by following the command&#x27;s instructions (a network fee applies).</li>"
             "</ol>"
             "</section>"
@@ -1975,6 +2465,30 @@ class CatalogServer:
             route="bounties",
             mode=self.config.mode,
             canonical=_canonical_url(self.config.public_url, ["bounties"]),
+            public_url=self.config.public_url,
+            noscript_html=ns,
+            domain_checks=self.config.verify_publisher_domains,
+        )
+
+    async def _html_claim(self, _req: web.Request) -> web.Response:
+        app_esc = html.escape(APP_NAME, quote=True)
+        ns = (
+            "<h1>Claim your earnings</h1>"
+            "<p>ShardBee prepares the claim and your wallet sends it. "
+            "Payment needs enough verifier signatures and funds left in the bounty.</p>"
+            "<p>This page needs JavaScript and a browser wallet. "
+            "You can also prepare a claim from a terminal: "
+            f"<code>{app_esc} bounty claim &lt;bounty_id&gt; --address &lt;payout-address&gt; --rpc-url &lt;your-rpc-url&gt;</code></p>"
+        )
+        return _render_shell(
+            title=f"Claim Your Earnings — Seeding Bounties | {BRAND_NAME}",
+            description=(
+                "Check what you can claim from ShardBee seeding bounties and send the claim "
+                "from your own wallet."
+            ),
+            route="claim",
+            mode=self.config.mode,
+            canonical=_canonical_url(self.config.public_url, ["claim"]),
             public_url=self.config.public_url,
             noscript_html=ns,
             domain_checks=self.config.verify_publisher_domains,
@@ -2044,20 +2558,52 @@ class CatalogServer:
                 )
                 + (
                     f"<pre>{_esc_line(detail['claim_command'], max_len=400)}</pre>"
-                    if detail.get("claim_command")
+                    if detail.get("claim_command") and detail.get("asset_type") != "dataset"
                     else ""
                 )
             )
+        is_ds = detail.get("asset_type") == "dataset"
+        ds_bounty_html = ""
+        if is_ds:
+            ds_link = ""
+            if detail.get("model_npub") and detail.get("model_repo"):
+                rev_qs = (
+                    f"?rev={quote(str(detail['revision']), safe='')}"
+                    if detail.get("revision")
+                    else ""
+                )
+                ds_href = (
+                    self._dataset_path(
+                        detail["model_npub"], strip_dataset_prefix(detail["model_repo"])
+                    )
+                    + rev_qs
+                )
+                ds_link = f'<p><a href="{ds_href}">View dataset</a></p>'
+            pull_part = (
+                f"<pre><code>{_esc_line(detail['pull_command'], max_len=400)}</code></pre>"
+                if detail.get("pull_command")
+                else ""
+            )
+            ds_bounty_html = (
+                f"{ds_link}{pull_part}"
+                "<p>Earning on datasets from your own computer isn't available yet. You can still download this dataset with the command above.</p>"
+            )
+        cmd_html = (
+            ""
+            if is_ds
+            else f"<pre>{_esc_line(detail['enrol_command'], max_len=400)}</pre>"
+            f"<pre>{_esc_line(detail['serve_command'], max_len=400)}</pre>"
+        )
         ns = (
             f"<h1>Seeding Bounty · {_esc_line(detail['repo'] or detail['bounty_id'])}</h1>"
             f"<p>Status: {_esc_line(detail['status'])} · Reward: {_esc_line(detail['amount_per_epoch'])} per period · "
             f"Pool: {_esc_line(detail['budget'])} {_esc_line(detail['chain_asset'])} · "
             f"Slots: {detail['slots_filled']}/{detail['max_slots']}</p>"
+            f"{ds_bounty_html}"
             f"{cov_note}"
             f"{escrow_html}"
             f'<p>Sponsor: <a href="/publishers/{quote(detail["sponsor_npub"], safe="")}">{_esc_line(detail["sponsor_npub"])}</a></p>'
-            f"<pre>{_esc_line(detail['enrol_command'], max_len=400)}</pre>"
-            f"<pre>{_esc_line(detail['serve_command'], max_len=400)}</pre>"
+            f"{cmd_html}"
             '<details class="tech-details"><summary>Details for developers</summary>'
             f"<p>Bounty ID: <code>{_esc_line(detail['bounty_id'])}</code> · "
             f"BitTorrent v2 hash: <code>{_esc_line(detail['btmh'])}</code></p>"
@@ -2100,7 +2646,11 @@ class CatalogServer:
             "<p>If this key has never had a Nostr profile, add --new.</p>"
             "<p>ShardBee checks your domain in the background. When your public profile and your website "
             "agree, your models show ✓ example.org. This confirms the link between the domain and your "
-            "publisher ID. It doesn&#x27;t tell anyone whether a model is safe or good.</p></li>"
+            "publisher ID. It doesn&#x27;t tell anyone whether a model is safe or good.</p>"
+            "<p>To use a named address such as alice@example.org, list the same pubkey value under "
+            "alice in nostr.json. In the profile command above, use --nip05 alice@example.org. "
+            "Sign with the same key you use for your models. Once the catalog confirms that the "
+            "address and publisher ID match, the badge shows ✓ alice@example.org.</p></li>"
             if self.config.verify_publisher_domains
             else (
                 "<li><strong>Verified publisher badge:</strong> Today the ✓ badge marks ShardBee&#x27;s own keys. "
@@ -2142,7 +2692,7 @@ class CatalogServer:
             '<details class="tech-details"><summary>Details for developers</summary>'
             "<p>Publishes a Kind 33003 manifest (tag d=repo@rev), Kind 33004 refs when applicable "
             "(explicit historical Hugging Face imports can omit refs), and a Kind 2003 NIP-35 torrent. "
-            "ShardBee accepts .safetensors, .gguf and .basalt weights, and .npz files containing only numeric arrays. When publishing or importing from Hugging Face, ShardBee checks the file structure. External torrent listings can describe files whose contents ShardBee hasn't inspected. These checks don't tell you whether a model is safe or good. Executable and pickle files are excluded.</p>"
+            "ShardBee accepts .safetensors (including .st), .gguf and .basalt weights, and .npz files containing only numeric arrays. When publishing or importing from Hugging Face, ShardBee checks the file structure. External torrent listings can describe files whose contents ShardBee hasn't inspected. These checks don't tell you whether a model is safe or good. Executable and pickle files are excluded.</p>"
             "</details></li>"
             "<li><strong>How it shows up:</strong> ShardBee sends your signed release information to your configured "
             "servers. The catalog lists valid releases it receives automatically. Check the publication result: "
@@ -2183,13 +2733,11 @@ class CatalogServer:
             return self._error_response(req, 404, "publisher not found")
         ident = pub["identity"]
         is_official = ident.get("status") == "official"
-        is_nip05 = (
-            (not is_official) and ident.get("status") == "nip05" and bool(ident.get("domain"))
-        )
+        is_nip05 = (not is_official) and ident.get("status") == "nip05" and bool(ident.get("label"))
         badge_line = (
             f"✓ {_esc_line(ident['label'])} · {_esc_line(ident['domain'])}"
             if is_official
-            else (f"✓ {_esc_line(ident['domain'])}" if is_nip05 else _esc_line(ident["label"]))
+            else (f"✓ {_esc_line(ident['label'])}" if is_nip05 else _esc_line(ident["label"]))
         )
         m_rows = "".join(
             f'<li><a href="/models/{quote(m["npub"], safe="")}/'
@@ -2197,18 +2745,28 @@ class CatalogServer:
             f"{(' — ' + _esc_line(m['summary'], max_len=240)) if m.get('summary') else ''}</li>"
             for m in pub["models"]
         )
+        d_rows = "".join(
+            f'<li><a href="{self._dataset_path(d["npub"], d["name"])}">{_esc_line(d["name"])}</a></li>'
+            for d in (pub.get("datasets") or [])
+        )
+        ds_cnt = int(pub.get("dataset_count") or 0)
+        ds_cnt_part = (
+            f" · {ds_cnt} {'dataset' if ds_cnt == 1 else 'datasets'}" if ds_cnt > 0 else ""
+        )
+        ds_sec = f"<h2>Datasets</h2><ul>{d_rows}</ul>" if d_rows else ""
         ns = (
             f"<h1>Publisher {_esc_line(pub['npub'])}</h1>"
             f"<p><strong>{badge_line}</strong></p>"
             f"<p>{_esc_line(pub['identity_note'])}</p>"
-            f"<p>{pub['model_count']} open-weight models · {pub['bounty_count']} seeding bounties</p>"
+            f"<p>{pub['model_count']} open-weight models{ds_cnt_part} · {pub['bounty_count']} seeding bounties</p>"
             f"<ul>{m_rows}</ul>"
+            f"{ds_sec}"
         )
         page_title = (
             "ShardBee (official) — Publisher"
             if is_official
             else (
-                f"{ident['domain']} — Publisher | {BRAND_NAME}"
+                f"{ident['label']} — Publisher | {BRAND_NAME}"
                 if is_nip05
                 else f"Publisher {pub['npub'][:16]}... | {BRAND_NAME}"
             )
@@ -2242,7 +2800,7 @@ class CatalogServer:
             "<p>Every listed release displays a server-derived source label from its verified signed manifest: "
             "<strong>Native on ShardBee</strong>, <strong>From Hugging Face</strong>, "
             "<strong>From Pirate Face</strong>, or <strong>From OpenFace</strong>. "
-            "ShardBee accepts .safetensors, .gguf and .basalt weights, and .npz files containing only numeric arrays. When publishing or importing from Hugging Face, ShardBee checks the file structure. External torrent listings can describe files whose contents ShardBee hasn't inspected. These checks don't tell you whether a model is safe or good. Executable and pickle formats are excluded.</p>"
+            "ShardBee accepts .safetensors (including .st), .gguf and .basalt weights, and .npz files containing only numeric arrays. When publishing or importing from Hugging Face, ShardBee checks the file structure. External torrent listings can describe files whose contents ShardBee hasn't inspected. These checks don't tell you whether a model is safe or good. Executable and pickle formats are excluded.</p>"
             "<h2>Mirror &amp; Seeder Bounties</h2>"
             "<p>Any mirror operator can join open seeding bounties with a Nostr key, a reachable BitTorrent port, "
             "and a USDT/USDC payout wallet — no accounts or gatekeepers required.</p>"

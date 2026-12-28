@@ -85,6 +85,21 @@ def test_python_js_pinned_public_verifier_parity() -> None:
     assert py_addrs == js_addrs, f"evm.py vs donate.js verifier pin drift: {py_addrs} != {js_addrs}"
 
 
+def test_python_js_claim_selector_parity() -> None:
+    """evm.py and claim.js must agree on both claim() and claimed() selectors."""
+    import re
+    from pathlib import Path
+
+    claim_js = (
+        Path(__file__).resolve().parents[1] / "src" / "shardbee" / "catalog" / "static" / "claim.js"
+    ).read_text(encoding="utf-8")
+    m_claim = re.search(r'const\s+SEL_CLAIM\s*=\s*"(0x[0-9a-fA-F]{8})"', claim_js)
+    m_claimed = re.search(r'const\s+SEL_CLAIMED\s*=\s*"(0x[0-9a-fA-F]{8})"', claim_js)
+    assert m_claim is not None and m_claimed is not None
+    assert m_claim.group(1).lower() == "0x" + evm.SEL_CLAIM.hex()
+    assert m_claimed.group(1).lower() == "0x" + evm.SEL_CLAIMED.hex()
+
+
 def test_python_js_custom_donation_bounds_parity() -> None:
     """donate.js custom menu and floor bounds match donate_recipe.py and all per-chain floors."""
     import re

@@ -372,20 +372,34 @@ def test_prepare_endpoint_quotes_eligibility_and_access_log_redaction() -> None:
                     },
                 ) as r2:
                     assert r2.status == 200
+                seeder_log_addr = "0x15d34AAf54267DB7D7c367839AAf71A00a2C6A65"
+                url_s = f"http://127.0.0.1:{srv2.port}/api/v1/bounties?" + urlencode(
+                    {"seeder_address": seeder_log_addr}
+                )
+                async with session.get(
+                    url_s,
+                    headers={
+                        "Referer": f"https://example.test/?seeder_address={seeder_log_addr}",
+                        "User-Agent": "SB-TEST-UA-7f3a",
+                    },
+                ) as r3:
+                    assert r3.status == 200
         finally:
             await srv2.stop()
             access_logger.removeHandler(handler)
             access_logger.setLevel(prev_level)
 
     asyncio.run(_run_real_access_log())
-    assert len(records) >= 3
+    assert len(records) >= 4
     assert any("GET /api/v1/donations/prepare HTTP/" in msg for msg in records), records
-    assert any("GET /api/v1/bounties HTTP/" in msg for msg in records), records
+    assert sum("GET /api/v1/bounties HTTP/" in msg for msg in records) >= 2, records
     for msg in records:
         low = msg.lower()
         assert DONOR_A.lower() not in low, msg
+        assert "0x15d34aaf54267db7d7c367839aaf71a00a2c6a65" not in low, msg
         assert "sponsor=" not in low, msg
         assert "sponsor_address=" not in low, msg
+        assert "seeder_address=" not in low, msg
         assert "slots" not in low, msg
         assert "days" not in low, msg
         assert "127.0.0.1" not in msg, msg
