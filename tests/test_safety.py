@@ -568,3 +568,65 @@ def test_safetensors_st_alias_validation_and_bounded_disk_read(
         monkeypatch.setattr(os, attr, fn)
     assert validate_open_fd("weights/HUGE.ST", 123) == "weights"
     assert read_calls == [8, len(hdr)]
+
+
+def test_pinned_runtime_packs_table_classification_bytes_and_bounded_fd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """D1/D2/D3: exact pinned pack table, wrong-case/generic-gz/bare exclusions, bytes & bounded FD checks."""
+    import hashlib
+
+    assert len(safety.PINNED_RUNTIME_PACKS) == 41
+    assert safety.PINNED_RUNTIME_PACKS["models/yue.tzf.gz"] == (
+        39_728_127, "8e7cce5aed5c546930259bb7f0eb5073b72194c2a403775b5b30e00c32fec29e",
+    )
+    assert safety.PINNED_RUNTIME_PACKS["models/tinypar.tpar.gz"][0] == 714_826
+    for exact in ("models/ar.tzf.gz", "models/yue.tzf.gz", "models/silero_vad.onnx.gz", "models/tinylid.bin.gz", "models/tinypar.tpar.gz"):
+        assert safety.classify_file_role(exact) == "weights"
+        for fn in (safety.classify_ext_v1_file_role, safety.classify_dataset_file_role):
+            with pytest.raises(SafetyError):
+                fn(exact)
+    for bad in ("models/AR.tzf.gz", "MODELS/ar.tzf.gz", "ar.tzf.gz", "models/other.tzf.gz", "archive.gz", "models/tinylid.bin", "models/silero_vad.onnx", "models/tinypar.tpar", "../models/ar.tzf.gz"):
+        with pytest.raises(SafetyError):
+            safety.classify_file_role(bad)
+
+    payload = b"\x1f\x8b\x08\x00" + bytes((i * 31) % 256 for i in range(140_000))
+    sha, pack = hashlib.sha256(payload).hexdigest(), "models/ar.tzf.gz"
+    monkeypatch.setattr(safety, "PINNED_RUNTIME_PACKS", {pack: (len(payload), sha)})
+    assert validate_file_bytes(pack, payload) == "weights"
+    for bad_data in (b"", payload[:-1], payload + b"\x00", payload[:-1] + bytes([payload[-1] ^ 1])):
+        with pytest.raises(SafetyError):
+            validate_file_bytes(pack, bad_data)
+    for prefix in (payload[:64], payload):
+        with pytest.raises(SafetyError):
+            validate_stream_header(pack, prefix, len(payload))
+
+    p = tmp_path / pack
+    p.parent.mkdir(parents=True)
+    p.write_bytes(payload)
+    read_sizes, orig_fdopen = [], os.fdopen
+
+    class _SpyReader:
+        def __init__(self, inner: object) -> None: self._inner = inner
+        def read(self, n: int = -1) -> bytes:
+            assert 0 < n <= safety.PINNED_PACK_CHUNK_BYTES
+            d = self._inner.read(n)  # type: ignore[attr-defined]
+            read_sizes.append(len(d))
+            return d
+        def __enter__(self) -> object: return self
+        def __exit__(self, *a: object) -> None: self._inner.close()  # type: ignore[attr-defined]
+
+    monkeypatch.setattr(os, "fdopen", lambda fd, mode="r", *a, **kw: _SpyReader(orig_fdopen(fd, mode, *a, **kw)))
+    assert validate_file_on_disk(tmp_path, pack) == "weights"
+    assert len(read_sizes) >= 3 and sum(read_sizes) == len(payload)
+    for wrong_bytes, zero_reads in ((b"", True), (payload[:-1], True), (payload + b"x", True), (payload[:-1] + bytes([payload[-1] ^ 0xFF]), False)):
+        p.write_bytes(wrong_bytes)
+        read_sizes.clear()
+        with pytest.raises(SafetyError):
+            validate_file_on_disk(tmp_path, pack)
+        assert (read_sizes == []) is zero_reads
+
+    assert safety.verify_pinned_pack_lfs_metadata(pack, {"size": len(payload), "sha256": sha}) == (len(payload), sha)
+    for bad_lfs in (None, {}, {"size": len(payload)}, {"size": len(payload) - 1, "sha256": sha}, {"size": len(payload), "sha256": "0" * 64}, {"size": len(payload), "sha256": sha, "oid": "0" * 64}):
+        with pytest.raises(SafetyError):
+            safety.verify_pinned_pack_lfs_metadata(pack, bad_lfs)

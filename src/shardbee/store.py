@@ -399,7 +399,7 @@ def _extract_manifest_columns(body: dict[str, Any]) -> dict[str, Any]:
         else (body.get("torrent_file") if isinstance(body.get("torrent_file"), dict) else {})
     )
     raw_tsha = tf.get("sha256")
-    torrent_sha = raw_tsha if isinstance(raw_tsha, str) and len(raw_tsha) == 64 else ""
+    torrent_sha = raw_tsha.lower() if isinstance(raw_tsha, str) and len(raw_tsha) == 64 else ""
     has_inline_torrent = 1 if (not is_ext_v1 and isinstance(tf.get("inline_b64"), str)) else 0
     min_variant_bytes, variant_count = smallest_variant(files)
     asset_type = manifest_asset_type(body)
@@ -1074,17 +1074,19 @@ class Store:
 
     def get_torrent_sha_asset_types(self, sha256_hex: str) -> set[str]:
         return self._col(
-            "SELECT DISTINCT asset_type FROM manifests WHERE lower(torrent_sha) = lower(?)",
-            (sha256_hex,),
+            "SELECT DISTINCT asset_type FROM manifests WHERE torrent_sha = ?",
+            (sha256_hex.lower(),),
         )
 
     def get_manifests_by_torrent_sha(self, sha256_hex: str) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._conn.execute(
                 "SELECT pubkey, repo, revision, event_id, btih, btmh, role, "
-                "verified, asset_type, visible, license_open, torrent_sha, has_inline_torrent, "
-                "manifest_json FROM manifests WHERE lower(torrent_sha) = lower(?)",
-                (sha256_hex,),
+                "verified, asset_type, visible, license_open, torrent_sha, has_inline_torrent "
+                "FROM manifests "
+                "WHERE torrent_sha = ? AND asset_type='dataset' AND visible=1 "
+                "AND license_open=1 AND verified=1",
+                (sha256_hex.lower(),),
             ).fetchall()
         return [dict(r) for r in rows]
 
@@ -1539,9 +1541,18 @@ class Store:
         )
         return bool(r["delivered"]) if r is not None else None
 
-    def save_bounty_manifest(self, digest: str, btmh: str, ev: Event, body: dict[str, Any]) -> None:
+    def save_bounty_manifest(
+        self,
+        digest: str,
+        btmh: str,
+        ev: Event,
+        body: dict[str, Any],
+        *,
+        replace: bool = False,
+    ) -> None:
+        verb = "REPLACE" if replace else "IGNORE"
         self._exec(
-            "INSERT OR IGNORE INTO bounty_manifests VALUES(?,?,?,?)",
+            f"INSERT OR {verb} INTO bounty_manifests VALUES(?,?,?,?)",
             (digest, btmh, json.dumps(ev.to_dict()), json.dumps(body)),
         )
 
@@ -2995,7 +3006,7 @@ class Store:
             rows = self._conn.execute(
                 "SELECT pubkey, repo, revision, event_id, verified, created_at, "
                 "hf_repo, license, total_bytes, file_count, manifest_digest, "
-                "asset_type, visible, license_open "
+                "asset_type, visible, license_open, role, profile, ext_source "
                 f"FROM manifests WHERE {where} "
                 "ORDER BY verified DESC, created_at DESC, pubkey ASC, repo ASC "
                 "LIMIT ?",

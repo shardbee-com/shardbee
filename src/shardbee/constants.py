@@ -47,6 +47,7 @@ CURATOR_TRUST_SCHEMA = "shardbee.curator.trust.v1"
 CURATOR_REVIEW_SCHEMA = "shardbee.curator.review.v1"
 CURATOR_HF_IMPORTS_SCHEMA = "shardbee.curator.hf_imports.v1"
 CRAWLER_STATUS_SCHEMA = "shardbee.crawler.status.v1"
+HF_SELECTED_EXT_SOURCE = "hf_stream_selected"
 CURATOR_DOC_MAX_EVENT_BYTES = 64 * 1024
 CURATOR_MAX_FUTURE_SKEW_S = 600
 TORRENT_BLOB_MAX_BYTES = 2 * 1024 * 1024

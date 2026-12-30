@@ -1454,3 +1454,71 @@ def test_proxy_basalt_and_npz_200_206_multipiece_invalid_suffix_and_empty(
             headers={"Range": "bytes=0-0"},
         )
         assert st_egr == 416
+
+
+@pytest.mark.timeout(45)
+def test_proxy_pinned_runtime_pack_streaming_reuse_cache_and_malicious_206(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """D2/D3: proxy verifies full pack before any 200/206, reuses pieces, skips text buffer, blocks malicious 206 & zero/oversize."""
+    import io
+
+    from aiohttp.test_utils import make_mocked_request
+
+    from shardbee import safety
+    from shardbee.constants import MANIFEST_SCHEMA, PROFILE_NATIVE
+    from shardbee.manifest import derive_native_revision, make_torrent_file_entry
+    from shardbee.torrent.profile import finalize_hybrid_torrent, hash_sources_once
+
+    pack, good_bytes = "models/ar.tzf.gz", b"\x1f\x8b\x08\x00" + bytes((i * 37) % 256 for i in range(40_000))
+    evil_bytes = b"EVIL_PACK_PAYLOAD" + bytes((i * 11) % 256 for i in range(len(good_bytes) - 17))
+    good_sha, kp = hashlib.sha256(good_bytes).hexdigest(), KeyPair.generate()
+    monkeypatch.setattr(safety, "PINNED_RUNTIME_PACKS", {pack: (len(good_bytes), good_sha)})
+
+    src_ok = tmp_path / "pack_ok"
+    (src_ok / "models").mkdir(parents=True)
+    (src_ok / pack).write_bytes(good_bytes)
+    full_val_paths, orig_val_bytes = [], safety.validate_file_bytes
+    monkeypatch.setattr(safety, "validate_file_bytes", lambda rp, d: (full_val_paths.append(rp), orig_val_bytes(rp, d))[1])
+
+    with FakeHF() as fake_hf, _ProxyHarness(tmp_path / "h_pack", hf_upstream=fake_hf.base_url) as h:
+        body_ok, raw_ok = h.seed_native(kp, "tinyasr-ok", src_ok, plen=16384)
+        rev_ok, btmh_ok = body_ok["revision"], body_ok["torrents"][0]["btmh"]
+        read_log, orig_read = [], h.proxy._range_reader
+
+        async def _spy_read(key: str, path: str, off: int, length: int, timeout: float) -> bytes:
+            read_log.append((path, off, length))
+            return await orig_read(key, path, off, length, timeout)
+
+        h.proxy._range_reader = _spy_read
+        st, _, data = _http(f"{h.base_url}/{kp.npub}/tinyasr-ok/resolve/{rev_ok}/{pack}")
+        assert st == 200 and data == good_bytes and len(read_log) == 3 and pack not in full_val_paths
+        read_log.clear()
+        st2, hdrs2, d2 = _http(f"{h.base_url}/{kp.npub}/tinyasr-ok/resolve/{rev_ok}/{pack}", headers={"Range": "bytes=16384-16415"})
+        assert st2 == 206 and d2 == good_bytes[16384:16416] and len(read_log) == 1 and hdrs2["content-range"] == f"bytes 16384-16415/{len(good_bytes)}"
+        h.proxy.streamer.invalidate(btmh_ok)
+        read_log.clear()
+        st3, _, d3 = _http(f"{h.base_url}/{kp.npub}/tinyasr-ok/resolve/{rev_ok}/{pack}", headers={"Range": "bytes=16384-16415"})
+        assert st3 == 206 and d3 == good_bytes[16384:16416] and len(read_log) == 3
+
+        meta_ok = parse_torrent(raw_ok)
+        for bad_sz in (0, len(good_bytes) + 1):
+            with pytest.raises(safety.SafetyError):
+                asyncio.run(h.proxy.streamer.ensure_header_valid(h.proxy._range_reader, btmh_ok, pack, pack, bad_sz, meta_ok))
+            resp_bad = asyncio.run(h.proxy.streamer.stream_file(make_mocked_request("GET", "/"), reader=h.proxy._range_reader, key=btmh_ok, torrent_path=pack, rel_path=pack, file_size=bad_sz, expected_sha256=good_sha, commit=rev_ok, meta=meta_ok, range_hdr="bytes=0-0"))
+            assert resp_bad.status == 502
+
+        h_evil = hash_sources_once([(pack.split("/"), lambda: io.BytesIO(evil_bytes))], 16384, compute_sums=True)
+        draft = {"schema": MANIFEST_SCHEMA, "repo": "tinyasr-evil", "license": "MIT", "ext": {}, "files": [{"path": pack, "size": len(good_bytes), "sha256": good_sha, "role": "weights", "pieces_root": h_evil.file_roots[pack].hex()}]}
+        rev_e = derive_native_revision(draft)
+        raw_e, _, btih_e, btmh_e = finalize_hybrid_torrent(rev_e, h_evil, [])
+        body_e = {**draft, "revision": rev_e, "torrents": [{"btih": btih_e, "btmh": btmh_e, "profile": PROFILE_NATIVE, "role": "own", "file_map": {pack: pack}}], "torrent_file": make_torrent_file_entry(raw_e), "web_seeds": [], "trackers": []}
+        h.index.ingest_manifest(build_manifest_event(kp, body_e, created_at=200), torrent_bytes=raw_e, enforce_profile_plen=False)
+        h.store.put_torrent_blob(raw_e, btmh_e)
+        save_e = h.tmp_path / "proxy_data" / "torrents" / btmh_e
+        (save_e / rev_e / "models").mkdir(parents=True, exist_ok=True)
+        (save_e / rev_e / pack).write_bytes(evil_bytes)
+        asyncio.run_coroutine_threadsafe(h._add_and_wait(body_e, raw_e, save_e), h._loop).result(timeout=20)
+        for hdrs in ({"Range": "bytes=16384-16415"}, {"Range": "bytes=-16"}, None):
+            st_e, _, raw_resp = _http(f"{h.base_url}/{kp.npub}/tinyasr-evil/resolve/{rev_e}/{pack}", headers=hdrs)
+            assert st_e == 502 and b"EVIL_PACK_PAYLOAD" not in raw_resp and "verification failed:" in json.loads(raw_resp.decode("utf-8"))["error"]

@@ -695,3 +695,61 @@ def test_hybrid_manifest_validates_trackers_web_seeds_and_urls_keeping_of_intero
     bad_urls["torrent_file"]["urls"] = "not-a-list"
     with pytest.raises(ManifestError):
         verify_manifest_event(build_manifest_event(kp, bad_urls), torrent_bytes=built.raw)
+
+
+def test_pinned_runtime_pack_manifest_pull_adopt_and_disk_verification(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """D2/D3: manifest, publish, pull cache write, adopt recheck enforce exact pin; ext-btv1 stays closed."""
+    from shardbee import safety
+    from shardbee.adopt import SnapshotIntegrityError, _verify_snapshot_sync
+    from shardbee.manifest import build_ext_v1_manifest
+    from shardbee.pull import _write_hf_cache
+
+    pack, payload = "models/ar.tzf.gz", b"\x1f\x8b\x08\x00" + b"P" * 4096
+    sha, kp = hashlib.sha256(payload).hexdigest(), KeyPair.generate()
+    monkeypatch.setattr(safety, "PINNED_RUNTIME_PACKS", {pack: (len(payload), sha)})
+    src = _make_model_dir(tmp_path / "m", extra={pack: payload})
+    ev, body, built = build_native_release(kp, src, repo="tinyasr-synth", license_spdx="MIT")
+    verified = verify_manifest_event(ev, torrent_bytes=built.raw, files_dir=src)
+    pf = next(f for f in verified["files"] if f["path"] == pack)
+    assert (pf["size"], pf["sha256"], pf["role"]) == (len(payload), sha, "weights")
+
+    # Pull cache write and adopt snapshot verification accept valid pack and reject tampered pack.
+    cache_root = tmp_path / "hf_cache"
+    assert pack in _write_hf_cache(cache_root, "org/tinyasr", "main", body["revision"], body, {}, src)
+    repo_cache = cache_root / "models--org--tinyasr"
+    snap_dir = repo_cache / "snapshots" / body["revision"]
+    _, _, adopted_paths = _verify_snapshot_sync(
+        repo_cache, snap_dir, ev, body, built.raw, pin_info=(built.btmh, False), partial=False, enforce_profile_plen=True
+    )
+    assert pack in adopted_paths
+    (src / pack).write_bytes(payload[:-1] + b"X")
+    for fn in (
+        lambda: verify_manifest_event(ev, torrent_bytes=built.raw, files_dir=src),
+        lambda: _write_hf_cache(tmp_path / "hf2", "org/tinyasr", "main", body["revision"], body, {}, src),
+    ):
+        with pytest.raises((ManifestError, safety.SafetyError)):
+            fn()
+    (repo_cache / "blobs" / sha).write_bytes(payload[:-1] + b"X")
+    with pytest.raises(SnapshotIntegrityError):
+        _verify_snapshot_sync(
+            repo_cache, snap_dir, ev, body, built.raw, pin_info=(built.btmh, False), partial=False, enforce_profile_plen=True
+        )
+
+    for mut in ({"size": len(payload) - 1}, {"size": 0}, {"sha256": "0" * 64}, {"role": "config"}):
+        bad = copy.deepcopy(body)
+        for f in bad["files"]:
+            if f["path"] == pack:
+                f.update(mut)
+                if f["size"] == 0:
+                    f.pop("pieces_root", None)
+        bad["revision"] = derive_native_revision(bad)
+        with pytest.raises(ManifestError):
+            verify_manifest_event(build_manifest_event(kp, bad))
+    with pytest.raises(safety.SafetyError):
+        build_ext_v1_manifest(kp, repo="ext/tinyasr", btih="a" * 40, license_spdx="MIT", files=[{"path": pack, "size": len(payload), "role": "weights"}])
+    ev_ext_ok, body_ext = build_ext_v1_manifest(kp, repo="ext/tinyasr", btih="a" * 40, license_spdx="MIT", files=[])
+    body_ext["files"] = [{"path": pack, "size": len(payload), "role": "weights"}]
+    with pytest.raises(ManifestError):
+        verify_manifest_event(build_manifest_event(kp, body_ext, created_at=ev_ext_ok.created_at))

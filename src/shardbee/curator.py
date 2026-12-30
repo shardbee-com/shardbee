@@ -56,6 +56,12 @@ _HF_SEG_RE = re.compile(r"^[A-Za-z0-9._-]+\Z")
 _REQ_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}\Z")
 _REV_RE = re.compile(r"^[A-Za-z0-9._/-]{1,128}\Z")
 _DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\Z")
+_GGUF_SPLIT_RE = re.compile(r"\A(?P<base>.+)-(?P<i>\d{5})-of-(?P<m>\d{5})\Z", re.IGNORECASE)
+_GGUF_SPLIT_MALFORMED_RE = re.compile(
+    r"(?:\A|-)(?:\d+-of-\d+|\d{5}-of-[^/-]+|[^/-]+-of-\d{5})\Z", re.IGNORECASE
+)
+_PATTERN_CHARS = frozenset("*?[]{}")
+_UNICODE_LINE_SEPS = frozenset("\u0085\u2028\u2029")
 _MAX_SAFE_INT = (1 << 53) - 1
 JCS_MAX_INT = _MAX_SAFE_INT
 
@@ -63,6 +69,9 @@ MAX_TRUST_LIST_ENTRIES = 256
 MAX_CREATOR_LABEL_LEN = 48
 MAX_REVIEW_DECISIONS = 180
 MAX_HF_IMPORT_REQUESTS = 20
+MAX_HF_INCLUDE_PATHS = 128
+MAX_HF_INCLUDE_PATHS_JSON_BYTES = 8192
+MAX_HF_FILES_FROM_BYTES = 64 * 1024
 MAX_STATUS_REVIEW_ITEMS = 60
 MAX_STATUS_SAMPLE_FILES = 5
 MAX_STATUS_DECISIONS = 50
@@ -531,10 +540,162 @@ def _validate_review_body(body: dict[str, Any], *, normalize: bool = False) -> d
     return {"schema": CURATOR_REVIEW_SCHEMA, "decisions": out}
 
 
+def parse_gguf_split_path(rel_path: str) -> tuple[tuple[str, str], int, int] | None:
+    """Parse a numbered GGUF split path `.../stem-NNNNN-of-MMMMM.gguf` strictly (1-based)."""
+    parts = rel_path.split("/")
+    name = parts[-1]
+    if not name.lower().endswith(".gguf"):
+        return None
+    stem = name[:-5]
+    m = _GGUF_SPLIT_RE.match(stem)
+    if m is None:
+        if _GGUF_SPLIT_MALFORMED_RE.search(stem):
+            raise CuratorError(f"malformed GGUF split numbering: {rel_path!r}")
+        return None
+    base, idx, total = m.group("base"), int(m.group("i")), int(m.group("m"))
+    if not base.strip() or total < 1 or idx < 1 or idx > total:
+        raise CuratorError(f"invalid GGUF split numbering ({idx}-of-{total}): {rel_path!r}")
+    return ("/".join(parts[:-1]).casefold(), base.casefold()), idx, total
+
+
+def validate_hf_include_paths(raw: Any, *, normalize: bool = False) -> list[str]:
+    """Strictly validate exact relative paths for selective GGUF HF imports."""
+    if not isinstance(raw, list) or not (1 <= len(raw) <= MAX_HF_INCLUDE_PATHS):
+        raise CuratorError(f"include_paths must be a list of 1..{MAX_HF_INCLUDE_PATHS} paths")
+    out: list[str] = []
+    for item in raw:
+        if (
+            not isinstance(item, str)
+            or not item
+            or item != item.strip()
+            or _contains_openface(item)
+            or safety.is_hidden_path(item)
+            or any(c in _PATTERN_CHARS or c in _UNICODE_LINE_SEPS for c in item)
+        ):
+            raise CuratorError(f"invalid include_paths entry: {item!r}")
+        try:
+            safety.validate_rel_path(item)
+            role = safety.classify_file_role(item)
+        except safety.SafetyError as exc:
+            raise CuratorError(f"disallowed include_paths entry {item!r}: {exc}") from exc
+        if not ((role == "weights" and item.lower().endswith(".gguf")) or role in ("doc", "license")):
+            raise CuratorError(
+                f"selective import allows .gguf and safe document/notice paths only: {item!r}"
+            )
+        out.append(item)
+    try:
+        safety.validate_path_set(out)
+    except safety.SafetyError as exc:
+        raise CuratorError(f"colliding include_paths entries: {exc}") from exc
+
+    has_model_gguf = False
+    split_groups: dict[tuple[str, str], tuple[int, set[int]]] = {}
+    for path in out:
+        if not path.lower().endswith(".gguf"):
+            continue
+        if "mmproj" not in Path(path).stem.lower():
+            has_model_gguf = True
+        parsed = parse_gguf_split_path(path)
+        if parsed is not None:
+            gkey, idx, total = parsed
+            prev_total, indices = split_groups.setdefault(gkey, (total, set()))
+            if prev_total != total:
+                raise CuratorError(f"mixed GGUF split totals ({prev_total} vs {total}) for {path!r}")
+            if idx in indices:
+                raise CuratorError(f"duplicate GGUF split part {idx} for {path!r}")
+            indices.add(idx)
+    if not has_model_gguf:
+        raise CuratorError("selective import requires at least one non-projector .gguf file")
+    for (_dir_k, base_k), (total, indices) in split_groups.items():
+        if len(indices) != total or min(indices) != 1 or max(indices) != total:
+            raise CuratorError(f"incomplete GGUF split set for {base_k!r} ({len(indices)}/{total})")
+
+    if normalize:
+        out.sort()
+    elif out != sorted(out):
+        raise CuratorError("include_paths must be in canonical sorted order")
+    encoded = json.dumps(out, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    if len(encoded) > MAX_HF_INCLUDE_PATHS_JSON_BYTES:
+        raise CuratorError(f"include_paths exceeds {MAX_HF_INCLUDE_PATHS_JSON_BYTES} bytes")
+    return out
+
+
+def load_hf_include_paths_file(
+    path: str | Path, *, repo: str | None = None, revision: str | None = None
+) -> list[str]:
+    """Read and validate a bounded local UTF-8 newline-delimited `--files-from` path list."""
+    if repo is not None and is_dataset_repo(repo):
+        raise CuratorError("--files-from is not supported for dataset imports")
+    if revision is not None and not _HEX40_RE.match(revision):
+        raise CuratorError("--files-from requires an immutable 40-hex commit revision")
+    raw_path = str(path)
+    file_path = Path(raw_path) if raw_path.strip() else None
+    if file_path is None or not file_path.is_file():
+        raise CuratorError(f"--files-from file not found: {raw_path!r}")
+    with file_path.open("rb") as fh:
+        raw = fh.read(MAX_HF_FILES_FROM_BYTES + 1)
+    if len(raw) > MAX_HF_FILES_FROM_BYTES:
+        raise CuratorError(f"--files-from exceeds {MAX_HF_FILES_FROM_BYTES} byte limit")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise CuratorError(f"--files-from must be valid UTF-8: {exc}") from exc
+    if text.startswith("\ufeff") or "\r" in text or any(c in _UNICODE_LINE_SEPS for c in text):
+        raise CuratorError("--files-from must be plain UTF-8 with LF line endings")
+    text = text.removesuffix("\n")
+    if not text:
+        raise CuratorError("--files-from file is empty")
+    lines = text.split("\n")
+    for idx, line in enumerate(lines, start=1):
+        if not line or line != line.strip():
+            raise CuratorError(f"--files-from line {idx} is empty or has surrounding whitespace")
+    return validate_hf_include_paths(lines, normalize=True)
+
+
+def decode_hf_job_selection(job: Mapping[str, Any]) -> tuple[int, tuple[str, ...] | None]:
+    """Decode and validate persisted hf_jobs selection mode (0/1/2) and include_paths_json."""
+    raw_mode = job.get("is_ondemand", 0)
+    if isinstance(raw_mode, bool):
+        mode = 1 if raw_mode else 0
+    elif isinstance(raw_mode, int) and raw_mode in (0, 1, 2):
+        mode = raw_mode
+    else:
+        raise CuratorError(f"invalid hf_jobs.is_ondemand value: {raw_mode!r}")
+    raw_json = job.get("include_paths_json", "")
+    if not isinstance(raw_json, str):
+        raise CuratorError("invalid hf_jobs.include_paths_json type")
+    if mode != 2:
+        if raw_json != "":
+            raise CuratorError("mismatched non-empty include_paths_json on non-selective job")
+        return mode, None
+    if not raw_json or len(raw_json.encode("utf-8")) > MAX_HF_INCLUDE_PATHS_JSON_BYTES:
+        raise CuratorError("missing or oversized include_paths_json on selective job")
+    try:
+        parsed = json.loads(raw_json)
+    except (ValueError, TypeError, RecursionError) as exc:
+        raise CuratorError(f"malformed include_paths_json: {exc}") from exc
+    paths = validate_hf_include_paths(parsed, normalize=False)
+    if jcs_canonicalize(paths) != raw_json:
+        raise CuratorError("non-canonical include_paths_json")
+    repo = str(job.get("repo") or "")
+    rev = str(job.get("revision") or "")
+    if is_dataset_repo(repo) or not _HEX40_RE.match(rev):
+        raise CuratorError("selective job requires non-dataset repo and 40-hex commit")
+    return 2, tuple(paths)
+
+
 def _validate_hf_import_request(entry: Any, *, normalize: bool = False) -> dict[str, Any]:
     if not isinstance(entry, dict):
         raise CuratorError("hf import request must be an object")
-    allowed = {"crawler", "request_id", "repo", "revision", "requested_at", "max_size_gb"}
+    allowed = {
+        "crawler",
+        "request_id",
+        "repo",
+        "revision",
+        "requested_at",
+        "max_size_gb",
+        "include_paths",
+    }
     extra = set(entry) - allowed
     if extra:
         raise CuratorError(f"unexpected keys in hf import request: {sorted(extra)}")
@@ -574,6 +735,14 @@ def _validate_hf_import_request(entry: Any, *, normalize: bool = False) -> dict[
             if not _is_nonneg_int(mgb) or mgb < 1 or mgb > MAX_HF_SIZE_GB:
                 raise CuratorError(f"max_size_gb must be 1..{MAX_HF_SIZE_GB}: {mgb!r}")
             out["max_size_gb"] = int(mgb)
+    if "include_paths" in entry:
+        if is_dataset_repo(norm_repo):
+            raise CuratorError("include_paths is not supported for dataset import requests")
+        if not _HEX40_RE.match(norm_rev):
+            raise CuratorError("include_paths requires an immutable 40-hex commit revision")
+        out["include_paths"] = validate_hf_include_paths(
+            entry["include_paths"], normalize=normalize
+        )
     return out
 
 

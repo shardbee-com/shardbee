@@ -112,6 +112,7 @@ CREATE TABLE IF NOT EXISTS hf_jobs (
     revision TEXT NOT NULL,
     commit_sha TEXT NOT NULL DEFAULT '',
     is_ondemand INTEGER NOT NULL DEFAULT 0,
+    include_paths_json TEXT NOT NULL DEFAULT '',
     max_size_bytes INTEGER NOT NULL DEFAULT 0,
     state TEXT NOT NULL,
     bytes_done INTEGER NOT NULL DEFAULT 0,
@@ -403,6 +404,14 @@ class CrawlerState:
                 if "incompatible_license" not in dec_cols:
                     self._conn.execute(
                         "ALTER TABLE curator_decisions ADD COLUMN incompatible_license INTEGER NOT NULL DEFAULT 0"
+                    )
+                hf_job_cols = {
+                    str(r["name"])
+                    for r in self._conn.execute("PRAGMA table_info(hf_jobs)").fetchall()
+                }
+                if "include_paths_json" not in hf_job_cols:
+                    self._conn.execute(
+                        "ALTER TABLE hf_jobs ADD COLUMN include_paths_json TEXT NOT NULL DEFAULT ''"
                     )
                 self._conn.commit()
         except BaseException:
@@ -996,7 +1005,8 @@ class CrawlerState:
         request_id: str = "",
         curator: str = "",
         commit_sha: str = "",
-        is_ondemand: bool = False,
+        is_ondemand: int | bool = False,
+        include_paths_json: str = "",
         max_size_bytes: int = 0,
         bytes_done: int = 0,
         bytes_total: int = 0,
@@ -1005,13 +1015,14 @@ class CrawlerState:
         reason: str = "",
         requested_at: int = 0,
     ) -> None:
+        ondemand_mode = (1 if is_ondemand else 0) if isinstance(is_ondemand, bool) else int(is_ondemand)
         with self._lock, self._conn:
             self._conn.execute(
                 "INSERT INTO hf_jobs("
                 "job_id, request_id, curator, repo, revision, commit_sha, is_ondemand, "
-                "max_size_bytes, state, bytes_done, bytes_total, btih, btmh, reason, "
-                "requested_at, created_at, updated_at) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                "include_paths_json, max_size_bytes, state, bytes_done, bytes_total, btih, btmh, "
+                "reason, requested_at, created_at, updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(job_id) DO UPDATE SET "
                 "commit_sha=CASE WHEN excluded.commit_sha != '' THEN excluded.commit_sha ELSE hf_jobs.commit_sha END, "
                 "state=excluded.state, "
@@ -1028,7 +1039,8 @@ class CrawlerState:
                     repo,
                     revision,
                     commit_sha.lower(),
-                    int(bool(is_ondemand)),
+                    ondemand_mode,
+                    str(include_paths_json),
                     max(0, int(max_size_bytes)),
                     state,
                     max(0, int(bytes_done)),
@@ -1085,7 +1097,7 @@ class CrawlerState:
         with self._lock:
             rows = self._conn.execute(
                 f"SELECT * FROM hf_jobs "
-                f"WHERE is_ondemand = 1 AND state IN ('queued', 'deferred_budget') "
+                f"WHERE is_ondemand IN (1, 2) AND state IN ('queued', 'deferred_budget') "
                 f"AND curator IN ({ph}) "
                 f"ORDER BY requested_at ASC, job_id ASC LIMIT ?",
                 params,

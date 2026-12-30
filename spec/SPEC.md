@@ -70,6 +70,7 @@ All structured event contents (`33003–33013`) MUST be canonical RFC 8785 JSON 
 - **NIP-35 (`2003`):** `content` is `"<repo>@<revision> (<license>)"`; tags include `["title", "<repo>@<rev>"]`, `["x", "<btih>"]`, `["i", "btmh:<btmh>"]`, `["a", "33003:<pubkey>:<repo>@<rev>"]`, `["t", "shardbee"]`, `["file", "<path>", "<size>"]` per file, and `["tracker", "<url>"]` per tracker.
 - **NIP-51 (`30000`):** Alias entries are encoded as either `["alias", "<alias>", "<target_pubkey_hex>", "<target_repo>"]` or `["a", "33004:<target_pubkey_hex>:<target_repo>", "<relay_hint>", "<alias>"]`.
 - **Curator Control Documents (`33012`):** MUST carry ONLY `["d", <slot>]` (from the closed 4-slot allowlist) and `["t", "shardbee-control"]` (NO `p` tags), integer-only canonical JCS JSON content matching the slot schema, and serialized event length `<= 65,536` bytes (`64 KiB`). Consumers MUST reject events with `created_at > now + 600` seconds, enforce monotonic `select_winning_event()` persistence, and treat `ignored_publishers` from any configured curator as overriding grants.
+  - **Selective GGUF HF import requests (`shardbee:curator:hf-imports`):** An individual model request entry MAY include an optional `include_paths` array (omitted completely for full imports) when `repo` is not a dataset and `revision` is a 40-lowercase-hex commit SHA. `include_paths` MUST contain `1..128` unique, exact, safe, non-dot relative paths in strict canonical sorted order, serialized to `<= 8,192` bytes of compact UTF-8 JSON, restricted to `.gguf` weights (at least one non-projector `.gguf`; strict 1-based `stem-NNNNN-of-MMMMM.gguf` split completeness `1..M` with no conflicting upstream group members) and safe `doc`/`license` paths (with root `LICENSE` and `README.md` explicitly listed whenever present upstream). Each `(repo, commit)` holds at most one immutable selection (full or exact selected set); conflicting mode or path sets MUST fail without streaming, overwriting, or updating refs.
 
 ---
 
@@ -244,6 +245,7 @@ Required tags on Kind A:
 Reserved `ext` keys (hashed into native `revision`, never transport hints):
 - `ext.successor`: reserved for publisher key-rotation / key-loss continuity.
 - `ext.bep46_pubkey`: reserved for future BEP 46 mutable torrent pointers.
+- `ext.source = "hf_stream_selected"` (on `shardbee.manifest.v1` / `pf-hybrid-1` / `role: "own"` with `hf_origin`): marks a complete torrent of explicitly selected unchanged files from Hugging Face rather than the entire upstream repository. Readers MUST preserve canonical `repo`, `revision`, `hf_origin`, and manifest verification, label the release as selected files, suppress full-repo `AutoConfig`/summary fallbacks, and reject mutable trusted-bridge auto-resolution locally (requiring a pinned commit or explicit `npub`/alias pull) without falling back upstream.
 
 ### 3.2 Native Revision Derivation (Allow-List Refinement)
 
@@ -319,7 +321,7 @@ The loopback BEP 19 web-seed shim serves a single HF route `/ws/<org>/<model>/<c
 
 | Role | Matching Filenames / Extensions | Payload Validation |
 |---|---|---|
-| `"weights"` | `.safetensors` (including `.st`), `.gguf`, `.basalt` | Safetensors header ≤ 25 MiB & contiguous in-bounds offsets; GGUF magic `GGUF` v2/v3; Basalt 64 KiB header (`BASALTMF` v2/v3, aligned non-overlapping per-part section table and multi-part records/filename suffix `-NN.basalt`, without hashing sections) |
+| `"weights"` | `.safetensors` (including `.st`), `.gguf`, `.basalt`, and exact case-sensitive byte-pinned runtime pack paths (`models/*.tzf.gz`, `models/silero_vad.onnx.gz`, `models/tinylid.bin.gz`, `models/tinypar.tpar.gz` from `TelegramMessenger/TinyASR@0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239`) | Safetensors header ≤ 25 MiB & contiguous in-bounds offsets; GGUF magic `GGUF` v2/v3; Basalt 64 KiB header (`BASALTMF` v2/v3, aligned non-overlapping per-part section table and multi-part records/filename suffix `-NN.basalt`, without hashing sections); pinned runtime packs require exact pinned compressed byte length and lowercase SHA-256 (matching LFS metadata on HF crawler/bridge; no generic `.gz` support; rejected on datasets, `ext-btv1-1`, official registry, magnet, Academic Torrents, and NIP-35) |
 | `"tokenizer"` | `tokenizer.model`, `tokenizer.model.v3`, `spiece.model`, `.tiktoken`, or allowed text files whose basename contains `tokenizer`, `vocab`, or `merges` | Protobufs ≤ 32 MiB, not pickle/ZIP, valid ModelProto top-level wire tags |
 | `"license"` | Extensionless or `.txt`/`.md`/`.markdown` stem in `{LICENSE, LICENCE, NOTICE, COPYING}` | UTF-8 text, no NUL/ZIP/shebang |
 | `"doc"` | `.nfo`, `.sfv`, `.md5`, `.sha1`, `.sha256`, `.sha512` (checked before license/tokenizer heuristics, so `tokenizer.json.sha256` and `LICENSE.nfo` classify as `"doc"`), `.md`, `.markdown`, extensionless/text stem in `{README, MODEL_CARD}`, extensionless `{SHA256SUMS, MD5SUMS, SHA1SUMS, SHA512SUMS}` (`SHA256SUMS.txt` remains `"config"`), and — exclusively for multi-file `ext-btv1-1` external torrents/manifests — exact root `.gitattributes` | UTF-8 text, no NUL/ZIP/shebang (external BT v1 manifests do not decode doc payloads; Academic Torrents, NIP-35, and native/bridged manifests never admit root `.gitattributes`, while curated official-registry entries intentionally accept it) |
@@ -563,7 +565,7 @@ Resolution order: `npub1.../<repo>` → NIP-05 (`user@domain/<repo>` or `domain/
 
 - `HEAD` triggers background pre-warming of initial pieces.
 - Only pieces verified against the signed v2 Merkle tree are served.
-- `.safetensors` (including `.st`), `.gguf`, `.basalt` (64 KiB header), complete `.npz` files, and protobuf headers are validated before forwarding any payload byte, including for range requests (even when headers or `.npz` archives span multiple pieces).
+- `.safetensors` (including `.st`), `.gguf`, `.basalt` (64 KiB header), complete `.npz` files, complete byte-pinned runtime packs (incremental SHA-256 over all verified pieces against the independent pin), and protobuf headers are validated before forwarding any payload byte, including for range requests (even when headers, `.npz` archives, or pinned packs span multiple pieces).
 - Full-file `GET` responses compute a streaming linear `SHA-256` and **hold the final chunk** until the digest matches the signed manifest; any mismatch aborts the stream and marks the file failed.
 
 ### 6.4 Catalog Publisher Domain Badges (NIP-05)

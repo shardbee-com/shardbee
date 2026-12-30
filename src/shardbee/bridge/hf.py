@@ -161,6 +161,7 @@ def _download_hf_file(
     repo_type: str = "model",
     exp_sha256: str | None,
     exp_blob_sha1: str | None,
+    expected_size: int | None = None,
     hf_token: str | None,
     timeout: float,
     allow_loopback: bool,
@@ -182,9 +183,13 @@ def _download_hf_file(
             raise OSError(f"HF file download HTTP {st} for {repo}@{commit}/{rel}")
         with dest.open("wb") as fp:
             while chunk := resp.read(65536):
+                total += len(chunk)
+                if expected_size is not None and total > expected_size:
+                    raise ValueError(f"HF upstream size exceeded {expected_size} for {rel!r}")
                 h256.update(chunk)
                 fp.write(chunk)
-                total += len(chunk)
+    if expected_size is not None and total != expected_size:
+        raise ValueError(f"HF upstream size mismatch for {rel!r}")
     digest = h256.hexdigest()
     if exp_sha256 and digest != exp_sha256.lower():
         raise ValueError(f"HF upstream sha256 mismatch for {rel!r}")
@@ -533,11 +538,17 @@ async def import_hf(
             kept_for_pin = []
             for s in safe_sibs:
                 rf = s["rfilename"]
-                if rf.lower().endswith((".npz", ".basalt", ".st")) and rf not in pinned_paths:
+                if (
+                    rf.lower().endswith((".npz", ".basalt", ".st"))
+                    or safety.pinned_runtime_pack(rf) is not None
+                ) and rf not in pinned_paths:
                     skipped_unsafe.append(rf)
                     continue
                 kept_for_pin.append(s)
             safe_sibs = kept_for_pin
+        for s in safe_sibs:
+            lfs = s.get("lfs") if isinstance(s.get("lfs"), dict) else None
+            safety.verify_pinned_pack_lfs_metadata(s["rfilename"], lfs)
 
     if not safe_sibs:
         raise ValueError(f"{hf_repo}@{commit}: no safe allow-listed files to import")
@@ -560,7 +571,8 @@ async def import_hf(
         has_lfs = False
         for s in safe_sibs:
             rel, lfs = s["rfilename"], (s.get("lfs") if isinstance(s.get("lfs"), dict) else None)
-            exp_sha = lfs.get("sha256") if lfs else None
+            exp_sha = (lfs.get("sha256") or lfs.get("oid")) if lfs else None
+            pin = None if dataset else safety.pinned_runtime_pack(rel)
             downloaded = await asyncio.to_thread(
                 _download_hf_file,
                 hf_base,
@@ -571,6 +583,7 @@ async def import_hf(
                 repo_type=repo_type,
                 exp_sha256=exp_sha,
                 exp_blob_sha1=s.get("blobId") if isinstance(s.get("blobId"), str) else None,
+                expected_size=(pin[0] if pin is not None else None),
                 hf_token=eff_hf_token,
                 timeout=timeout,
                 allow_loopback=allow_loopback,

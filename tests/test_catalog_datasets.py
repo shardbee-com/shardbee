@@ -1924,3 +1924,143 @@ def test_eligible_dataset_bounty_leaves_model_stats_unchanged_and_ssr_bounty_hon
             srv_ds.close()
 
     asyncio.run(_run())
+
+
+def test_bounty_snapshot_reuses_dataset_only_btmhs_across_unmatched_offers(tmp_path: Path) -> None:
+    ds_kp, sponsor_kp, now_ts = KeyPair.generate(), KeyPair.generate(), 1_790_002_000.0
+    ds_ev, ds_body, _, _ = _make_ds(ds_kp, tmp_path / "ds", inline=False)
+    t0 = ds_body["torrents"][0]
+    offers = [
+        _make_escrow_offer(
+            sponsor_kp,
+            {
+                **ds_body,
+                "repo": f"nobody/unmatched-{i}",
+                "revision": f"{i + 1:040x}",
+                "torrents": [{**t0, "btmh": f"{i + 100:064x}"}],
+            },
+            ds_ev,
+            salt_seed=f"unmatched-{i}",
+        )
+        for i in range(4)
+    ]
+    with Store(tmp_path / "snap.sqlite3") as st:
+        cat = CatalogIndexer(st, CatalogConfig(mode="live"), clock=lambda: now_ts)
+        assert cat.ingest_events(offers, now=int(now_ts)).accepted == 4
+        calls, orig = 0, st.dataset_only_btmhs
+
+        def _counted() -> frozenset[str]:
+            nonlocal calls
+            calls += 1
+            return orig()
+
+        st.dataset_only_btmhs = _counted  # type: ignore[method-assign]
+        cat._bounty_cache = None
+        assert len(cat._get_bounty_snapshot().items) == 4
+        assert calls <= 1
+        calls = 0
+        cat._bounty_cache = None
+        assert len(cat._bounty_proj_cache) == 4
+        assert len(cat._get_bounty_snapshot().items) == 4
+        assert calls <= 1
+
+
+def test_bounty_snapshot_omits_offer_pointing_at_hidden_dataset(tmp_path: Path) -> None:
+    ds_kp, sponsor_kp, now_ts = KeyPair.generate(), KeyPair.generate(), 1_790_002_000.0
+    ds_ev, ds_body, _, _ = _make_ds(ds_kp, tmp_path / "hid", repo="datasets/ind/hidden-ds")
+    t0 = ds_body["torrents"][0]
+    hid_offer = _make_escrow_offer(
+        sponsor_kp,
+        {**ds_body, "repo": "nobody/spoofed-model", "revision": "f" * 40, "torrents": [t0]},
+        ds_ev,
+        salt_seed="hid-ds-btmh",
+    )
+    hid_bid = json.loads(hid_offer.content)["bounty_id"]
+    other_offers = [
+        _make_escrow_offer(
+            sponsor_kp,
+            {
+                **ds_body,
+                "repo": f"nobody/other-{i}",
+                "revision": f"{i + 1:040x}",
+                "torrents": [{**t0, "btmh": f"{i + 200:064x}"}],
+            },
+            ds_ev,
+            salt_seed=f"other-{i}",
+        )
+        for i in range(2)
+    ]
+    with Store(tmp_path / "hid_bounty.sqlite3") as st:
+        cat = CatalogIndexer(st, CatalogConfig(mode="live"), clock=lambda: now_ts)
+        assert cat.ingest_events([ds_ev, hid_offer, *other_offers], now=int(now_ts)).accepted == 4
+        assert hid_bid not in cat._get_bounty_snapshot().by_id
+        cat._dataset_offer_event_ids = frozenset()
+        calls, orig = 0, st.dataset_only_btmhs
+
+        def _counted() -> frozenset[str]:
+            nonlocal calls
+            calls += 1
+            return orig()
+
+        st.dataset_only_btmhs = _counted  # type: ignore[method-assign]
+        cat._bounty_cache = None
+        snap = cat._get_bounty_snapshot()
+        assert hid_bid not in snap.by_id
+        assert len(snap.items) == 2
+        assert calls == 1
+        assert cat.get_bounty_detail(hid_bid) is None
+
+
+def test_get_manifests_by_torrent_sha_filters_hidden_and_omits_manifest_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    off_kp, now_ts = KeyPair.generate(), 1_790_002_000.0
+    monkeypatch.setattr(dp, "OFFICIAL_PUBKEYS_HEX", frozenset({off_kp.pubkey_hex}))
+    blob_dir = tmp_path / "blobs"
+    blob_dir.mkdir()
+    d_elig, b_elig, r_elig, _ = _make_ds(
+        off_kp,
+        tmp_path / "elig",
+        repo="datasets/our/shared-sha",
+        license_str="CC0-1.0",
+        inline=False,
+    )
+    sha_elig = hashlib.sha256(r_elig).hexdigest()
+    (blob_dir / f"{sha_elig}.torrent").write_bytes(r_elig)
+    hidden_evs = [
+        build_manifest_event(KeyPair.generate(), b_elig, created_at=1_790_000_200)
+        for _ in range(25)
+    ]
+    with Store(tmp_path / "shared_sha.sqlite3") as st:
+        cat = CatalogIndexer(
+            st, CatalogConfig(mode="live", torrent_blob_dir=str(blob_dir)), clock=lambda: now_ts
+        )
+        assert cat.ingest_events(hidden_evs, now=int(now_ts)).accepted == 25
+        assert cat.ingest_events([d_elig], now=int(now_ts)).accepted == 1
+        assert cat.get_torrent_blob_by_sha(sha_elig) == r_elig
+        rows = st.get_manifests_by_torrent_sha(sha_elig)
+        assert len(rows) == 1
+        assert rows[0]["pubkey"] == off_kp.pubkey_hex
+        assert rows[0]["repo"] == "datasets/our/shared-sha"
+        assert "manifest_json" not in rows[0]
+        assert st.get_manifests_by_torrent_sha(sha_elig.upper()) == rows
+
+
+def test_torrent_sha_queries_use_index_plan(tmp_path: Path) -> None:
+    sha = "ab" * 32
+    with Store(tmp_path / "plan.sqlite3") as st:
+        captured: list[str] = []
+        st._conn.set_trace_callback(captured.append)
+        try:
+            st.get_torrent_sha_asset_types(sha)
+            st.get_manifests_by_torrent_sha(sha)
+        finally:
+            st._conn.set_trace_callback(None)
+        assert len(captured) == 2
+        for sql in captured:
+            plan = " | ".join(
+                str(r[3]) for r in st._conn.execute("EXPLAIN QUERY PLAN " + sql).fetchall()
+            )
+            assert "SEARCH" in plan
+            assert "idx_manifests_torrent_sha" in plan
+            assert "SCAN" not in plan

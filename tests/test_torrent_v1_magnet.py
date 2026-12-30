@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import io
+from pathlib import Path
 
 import pytest
 
@@ -418,3 +419,41 @@ def test_mistral_shaped_v1_torrent_with_nfo_and_sha256_verifies_and_rejects_role
     )
     with pytest.raises(ManifestError, match="role mismatch"):
         verify_manifest_event(ev_bad)
+
+
+def test_pinned_runtime_packs_rejected_on_all_external_v1_registry_magnet_and_nip35_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """D1/D3: single/multi v1, has_safe_weights, NIP-35, Academic Torrents, official registry, magnet stay closed."""
+    import asyncio
+    import json
+
+    from shardbee.constants import KIND_NIP35_TORRENT
+    from shardbee.crawler.policy import has_safe_weights
+    from shardbee.crawler.registry import load_official_registry
+    from shardbee.crawler.sources import academictorrents as at_src
+    from shardbee.crawler.sources.nostr35 import parse_nip35_event
+    from shardbee.importer_magnet import import_magnet
+    from shardbee.nostr.event import sign_event
+    from shardbee.nostr.keys import KeyPair
+
+    pack, payload = "models/ar.tzf.gz", b"\x1f\x8b\x08\x00" + b"Z" * 128
+    sha = hashlib.sha256(payload).hexdigest()
+    monkeypatch.setattr(safety, "PINNED_RUNTIME_PACKS", {pack: (len(payload), sha), "ar.tzf.gz": (len(payload), sha)})
+    raw_sf, btih_sf = _make_v1_torrent(name="ar.tzf.gz", single_data=payload)
+    raw_mf, btih_mf = _make_v1_torrent(name="TinyASR", files=[(["models", "ar.tzf.gz"], payload, b"")])
+    for raw_t, btih in ((raw_sf, btih_sf), (raw_mf, btih_mf)):
+        with pytest.raises(safety.SafetyError):
+            parse_v1_torrent(raw_t, expected_btih=btih, require_all_safe=True)
+    assert not has_safe_weights([{"path": pack, "size": len(payload), "role": "weights"}])
+    assert at_src.evaluate_academictorrents_torrent(at_src.AcademicTorrentsItem(btih_mf, "TinyASR weights", "Dataset", "model", "MIT", ""), raw_mf) is None
+    ev_n35 = sign_event(KeyPair.generate(), KIND_NIP35_TORRENT, "TinyASR weights", [["x", btih_mf], ["title", "TinyASR"], ["file", pack, str(len(payload))]], created_at=1_760_000_000)
+    assert parse_nip35_event(ev_n35, own_pubkey="0" * 64) is None
+    reg_file = tmp_path / "official_registry.json"
+    reg_file.write_text(json.dumps({"entries": [{"btih": btih_mf, "creator": "org", "repo": "org/tinyasr", "license": "MIT", "trackers": [], "files": [{"path": pack, "size": len(payload)}]}]}), encoding="utf-8")
+    with pytest.raises(safety.SafetyError):
+        load_official_registry(reg_file)
+    tor_path = tmp_path / "tiny.torrent"
+    tor_path.write_bytes(raw_mf)
+    with pytest.raises(safety.SafetyError):
+        asyncio.run(import_magnet(f"magnet:?xt=urn:btih:{btih_mf}", repo="org/tinyasr", license_spdx="MIT", torrent_file=tor_path, dry_run=True))

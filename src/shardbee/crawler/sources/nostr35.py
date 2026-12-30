@@ -109,7 +109,7 @@ def parse_nip35_event(
                 return None
             try:
                 safety.validate_rel_path(rel_path)
-                role = safety.classify_file_role(rel_path)
+                role = safety.classify_file_role(rel_path, allow_pinned_packs=False)
             except safety.SafetyError:
                 return None
             seen_paths.add(rel_path)

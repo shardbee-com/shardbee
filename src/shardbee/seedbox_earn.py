@@ -457,7 +457,7 @@ class SeedboxEarner:
             or not sb._is_release_eligible(body, found_ev.pubkey)
         ):
             raise ValueError("verified manifest mismatch or ineligible dataset")
-        self.store.save_bounty_manifest(want_dig, btmh, found_ev, body)
+        self.store.save_bounty_manifest(want_dig, btmh, found_ev, body, replace=True)
         save_dir = sb._validate_contained_save_dir("hybrid", btmh, str(row["save_path"]))
         if require_pieces:
             eng = sb.engine

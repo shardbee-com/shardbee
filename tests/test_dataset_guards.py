@@ -14,12 +14,18 @@ import pytest
 
 import shardbee.dataset_policy as dp
 from shardbee.bounty.events import manifest_digest
+from shardbee.cli import (
+    _load_manifest_and_meta,
+    _offer_eligible_in_store,
+)
 from shardbee.cli import build_parser as build_cli_parser
 from shardbee.cli import main as cli_main
 from shardbee.constants import get_paths
 from shardbee.curator import build_curator_trust_event
 from shardbee.daemon import ControlClient, Daemon, DaemonConfig
 from shardbee.donations.cli import _build_parser as build_donations_parser
+from shardbee.index import Index
+from shardbee.manifest import build_manifest_event
 from shardbee.nostr import Event, KeyPair
 from shardbee.nostr.relay import RelayPool
 from shardbee.publish import keygen
@@ -31,6 +37,7 @@ from shardbee.seedbox import (
     compute_priority_key,
 )
 from shardbee.seedbox_earn import SeedboxEarner
+from shardbee.store import Store
 from shardbee.torrent.profile import parse_torrent
 from tests.fakes.relay import FakeRelay
 from tests.test_dataset_store import _make_dataset_release, _make_model_release
@@ -1294,7 +1301,7 @@ def _offer_listing_verifier(
     sponsor_kp: KeyPair,
     v_svc: Any,
     body: dict[str, Any],
-    m_ev: Event,
+    m_ev: Event | None,
     *,
     start_at: int = 1790000100,
     end_at: int = 1790000100 + 3600 * 5,
@@ -1319,7 +1326,7 @@ def _offer_listing_verifier(
         btmh=primary["btmh"],
         repo=body["repo"],
         revision=body["revision"],
-        manifest_event_id=m_ev.id,
+        manifest_event_id=m_ev.id if m_ev is not None else "",
         budget="10.00",
         amount_per_epoch="1.00",
         chain_asset="base/usdc",
@@ -2242,3 +2249,209 @@ def test_pre_ingestion_blob_serves_model_refuses_dataset(tmp_path: Path) -> None
         assert cat.get_torrent_blob_by_sha(m_sha) == m_raw
         assert cat.get_torrent_blob_by_sha(pq_sha) is None
         assert cat.get_torrent_blob_by_sha(txt_sha) is None
+
+
+# --- Signer-aware manifest matching regressions ---
+
+
+def _snap_pubkey(store: Store, mdig: str) -> str | None:
+    snap = store.get_bounty_manifest(mdig)
+    return snap[0].pubkey if snap is not None else None
+
+
+def test_manifest_signer_newer_copy_skipped_for_genuine(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cases = _three_challengeable_dataset_cases(tmp_path, monkeypatch)
+    o_ev, o_body, _, _ = cases["our_mit"]
+    copy_ev = build_manifest_event(cases["ind_kp"], o_body, created_at=o_ev.created_at + 100)
+    mdig, our_pk = manifest_digest(o_body), cases["our_kp"].pubkey_hex
+    v_kp, sponsor_kp = KeyPair.generate(), KeyPair.generate()
+
+    async def _run() -> None:
+        async with FakeRelay() as relay:
+            with _make_verifier_service(tmp_path / "v1", v_kp, relays=(relay.url,)) as svc:
+                off_ev = _offer_listing_verifier(sponsor_kp, svc, o_body, o_ev)
+                off = json.loads(off_ev.content)
+                async with RelayPool([relay.url], allow_loopback=True) as pool:
+                    for ev in (o_ev, copy_ev, off_ev):
+                        await pool.publish(ev)
+                    assert await svc.discover_offers(pool=pool, now=1790000200) == 1
+                    assert [r["bounty_id"] for r in svc.state.list_open_offers(now=1790000200)] == [
+                        off["bounty_id"]
+                    ]
+                    assert _snap_pubkey(svc.store, mdig) == our_pk
+                    with _make_verifier_service(tmp_path / "v2", v_kp, relays=(relay.url,)) as s2:
+                        assert await s2._check_offer_manifest_eligible(off, pool=pool) == (
+                            True,
+                            "ok",
+                        )
+                    with _make_verifier_service(tmp_path / "v3", v_kp, relays=(relay.url,)) as s3:
+                        loaded = await s3._ensure_manifest_and_meta(off, pool=pool)
+                        assert loaded is not None and loaded[0]["repo"] == o_body["repo"]
+                        assert _snap_pubkey(s3.store, mdig) == our_pk
+
+            p_loc = get_paths(tmp_path / "cli_loc")
+            p_loc.ensure_dirs()
+            with Store(p_loc.db_path) as st_loc:
+                idx = Index(st_loc)
+                idx.ingest_manifest(o_ev)
+                idx.ingest_manifest(copy_ev)
+                assert _offer_eligible_in_store(st_loc, off) == (True, "ok")
+                got_b, _ = await _load_manifest_and_meta(st_loc, off, paths=p_loc)
+                assert got_b["repo"] == o_body["repo"] and _snap_pubkey(st_loc, mdig) == our_pk
+
+            p_rel = get_paths(tmp_path / "cli_rel")
+            p_rel.ensure_dirs()
+            with Store(p_rel.db_path) as st_rel:
+                got_r, _ = await _load_manifest_and_meta(
+                    st_rel, off, paths=p_rel, relays=[relay.url], allow_loopback=True
+                )
+                assert got_r["repo"] == o_body["repo"] and _snap_pubkey(st_rel, mdig) == our_pk
+
+    asyncio.run(_run())
+
+
+def test_manifest_signer_ineligible_only_refused_and_not_saved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cases = _three_challengeable_dataset_cases(tmp_path, monkeypatch)
+    o_ev, o_body, _, _ = cases["our_mit"]
+    copy_ev = build_manifest_event(cases["ind_kp"], o_body, created_at=o_ev.created_at + 100)
+    mdig = manifest_digest(o_body)
+    v_kp, sponsor_kp = KeyPair.generate(), KeyPair.generate()
+
+    async def _run() -> None:
+        async with FakeRelay() as relay:
+            with _make_verifier_service(tmp_path / "v_bad", v_kp, relays=(relay.url,)) as svc:
+                off_ev = _offer_listing_verifier(sponsor_kp, svc, o_body, copy_ev)
+                off = json.loads(off_ev.content)
+                async with RelayPool([relay.url], allow_loopback=True) as pool:
+                    await pool.publish(copy_ev)
+                    await pool.publish(off_ev)
+                    assert await svc.discover_offers(pool=pool, now=1790000200) == 0
+                    ok, rsn = await svc._check_offer_manifest_eligible(off, pool=pool)
+                    assert ok is False and "dataset" in rsn.lower()
+                    assert await svc._ensure_manifest_and_meta(off, pool=pool) is None
+                    assert svc.store.get_bounty_manifest(mdig) is None
+
+            p_cli = get_paths(tmp_path / "cli_bad")
+            p_cli.ensure_dirs()
+            with Store(p_cli.db_path) as st:
+                with pytest.raises(ValueError, match="dataset"):
+                    await _load_manifest_and_meta(
+                        st, off, paths=p_cli, relays=[relay.url], allow_loopback=True
+                    )
+                assert st.get_bounty_manifest(mdig) is None
+                assert _offer_eligible_in_store(st, off)[0] is False
+
+    asyncio.run(_run())
+
+
+def test_manifest_signer_poisoned_snapshot_healed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cases = _three_challengeable_dataset_cases(tmp_path, monkeypatch)
+    o_ev, o_body, _, _ = cases["our_mit"]
+    copy_ev = build_manifest_event(cases["ind_kp"], o_body, created_at=o_ev.created_at + 100)
+    mdig, btmh = manifest_digest(o_body), o_body["torrents"][0]["btmh"]
+    our_pk = cases["our_kp"].pubkey_hex
+    v_kp, sponsor_kp = KeyPair.generate(), KeyPair.generate()
+
+    async def _run() -> None:
+        async with FakeRelay() as relay:
+            with _make_verifier_service(tmp_path / "v_h1", v_kp, relays=(relay.url,)) as svc1:
+                off_ev = _offer_listing_verifier(sponsor_kp, svc1, o_body, o_ev)
+                off = json.loads(off_ev.content)
+                svc1.store.save_bounty_manifest(mdig, btmh, copy_ev, o_body)
+                async with RelayPool([relay.url], allow_loopback=True) as pool:
+                    await pool.publish(o_ev)
+                    await pool.publish(copy_ev)
+                    assert await svc1._check_offer_manifest_eligible(off, pool=pool) == (True, "ok")
+                    assert _snap_pubkey(svc1.store, mdig) == our_pk
+                    with _make_verifier_service(tmp_path / "v_h2", v_kp, relays=(relay.url,)) as s2:
+                        s2.store.save_bounty_manifest(mdig, btmh, copy_ev, o_body)
+                        loaded = await s2._ensure_manifest_and_meta(off, pool=pool)
+                        assert loaded is not None and loaded[0]["repo"] == o_body["repo"]
+                        assert _snap_pubkey(s2.store, mdig) == our_pk
+
+            p_loc = get_paths(tmp_path / "cli_h_loc")
+            p_loc.ensure_dirs()
+            with Store(p_loc.db_path) as st_loc:
+                st_loc.save_bounty_manifest(mdig, btmh, copy_ev, o_body)
+                Index(st_loc).ingest_manifest(o_ev)
+                assert _offer_eligible_in_store(st_loc, off) == (True, "ok")
+                got_l, _ = await _load_manifest_and_meta(st_loc, off, paths=p_loc)
+                assert got_l["repo"] == o_body["repo"] and _snap_pubkey(st_loc, mdig) == our_pk
+
+            p_rel = get_paths(tmp_path / "cli_h_rel")
+            p_rel.ensure_dirs()
+            with Store(p_rel.db_path) as st_rel:
+                st_rel.save_bounty_manifest(mdig, btmh, copy_ev, o_body)
+                got_r, _ = await _load_manifest_and_meta(
+                    st_rel, off, paths=p_rel, relays=[relay.url], allow_loopback=True
+                )
+                assert got_r["repo"] == o_body["repo"] and _snap_pubkey(st_rel, mdig) == our_pk
+
+    asyncio.run(_run())
+
+
+def test_manifest_signer_survives_eleven_copies_without_event_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cases = _three_challengeable_dataset_cases(tmp_path, monkeypatch)
+    o_ev, o_body, _, _ = cases["our_mit"]
+    mdig, our_pk = manifest_digest(o_body), cases["our_kp"].pubkey_hex
+    copies = [
+        build_manifest_event(KeyPair.generate(), o_body, created_at=o_ev.created_at + 10 + i)
+        for i in range(11)
+    ]
+    v_kp, sponsor_kp = KeyPair.generate(), KeyPair.generate()
+
+    async def _run() -> None:
+        async with FakeRelay(max_events_per_req=10) as relay:
+            with _make_verifier_service(tmp_path / "v_11", v_kp, relays=(relay.url,)) as svc:
+                off_ev = _offer_listing_verifier(sponsor_kp, svc, o_body, None)
+                off = json.loads(off_ev.content)
+                assert off["manifest_event_id"] == ""
+                async with RelayPool([relay.url], allow_loopback=True) as pool:
+                    for ev in (o_ev, *copies, off_ev):
+                        await pool.publish(ev)
+                    assert await svc.discover_offers(pool=pool, now=1790000200) == 1
+                    assert _snap_pubkey(svc.store, mdig) == our_pk
+                    with _make_verifier_service(tmp_path / "v_11b", v_kp, relays=(relay.url,)) as s:
+                        loaded = await s._ensure_manifest_and_meta(off, pool=pool)
+                        assert loaded is not None and loaded[0]["repo"] == o_body["repo"]
+
+            p_cli = get_paths(tmp_path / "cli_11")
+            p_cli.ensure_dirs()
+            with Store(p_cli.db_path) as st:
+                got_b, _ = await _load_manifest_and_meta(
+                    st, off, paths=p_cli, relays=[relay.url], allow_loopback=True
+                )
+                assert got_b["repo"] == o_body["repo"] and _snap_pubkey(st, mdig) == our_pk
+
+            monkeypatch.setattr(dp, "OFFICIAL_PUBKEYS_HEX", frozenset())
+            tc = frozenset({our_pk.upper()})
+            with _make_verifier_service(
+                tmp_path / "v_11_tc", v_kp, relays=(relay.url,), trusted_crawlers=tc
+            ) as svc_tc:
+                async with RelayPool([relay.url], allow_loopback=True) as pool:
+                    assert await svc_tc._check_offer_manifest_eligible(off, pool=pool) == (
+                        True,
+                        "ok",
+                    )
+            p_tc = get_paths(tmp_path / "cli_11_tc")
+            p_tc.ensure_dirs()
+            with Store(p_tc.db_path) as st_tc:
+                got_tc, _ = await _load_manifest_and_meta(
+                    st_tc,
+                    off,
+                    paths=p_tc,
+                    relays=[relay.url],
+                    allow_loopback=True,
+                    trusted_crawlers=tc,
+                )
+                assert got_tc["repo"] == o_body["repo"]
+
+    asyncio.run(_run())

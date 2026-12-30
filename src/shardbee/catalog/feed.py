@@ -101,7 +101,8 @@ def _build_feed_items(*, base: str, items: Iterable[dict[str, Any]]) -> list[_Fe
             continue
 
         size_str = og.fmt_bytes(item.get("total_bytes"))
-        title_str = f"{repo} [{size_str}]"
+        sel_part = " · Selected GGUF files" if item.get("selected_files") else ""
+        title_str = f"{repo} [{size_str}]{sel_part}"
         item_link = f"{base}/models/{npub_q}/{repo_q}?rev={rev_q}"
         guid_str = f"shardbee:{pubkey}:{repo}:{rev}"
         ts = _epoch_int(item.get("added_at") or item.get("created_at") or 0)
@@ -116,7 +117,7 @@ def _build_feed_items(*, base: str, items: Iterable[dict[str, Any]]) -> list[_Fe
             files_part = "1 file"
         else:
             files_part = f"{file_count} files"
-        desc = f"{ver_label} · {lic_label} · {files_part}."
+        desc = f"{ver_label} · {lic_label} · {files_part}{sel_part}."
         summary = _clean(item.get("summary") or "", max_len=300).strip()
         if summary:
             desc = f"{desc} {summary}"

@@ -175,6 +175,32 @@ shardbee curate import-hf Qwen/Qwen4-35B-A3B@main --pin --max-size 150 --wait --
 
 If `--pin` is used and the `hf-imports` publish succeeds while the separate `trust` pin publish fails, `shardbee curate import-hf` reports explicit partial success (exit code `2`) and prints the exact `shardbee curate pin add <org/repo>` retry command. Note that only replacing or restarting the crawler interrupts a running HF import (restarting it from byte 0); a routine site deploy with an unchanged crawler does not.
 
+### Selective On-Demand GGUF Imports (`--files-from`)
+
+For large GGUF repositories whose full tree exceeds the on-demand size cap, a curator may explicitly opt in to mirroring an exact subset of unchanged files at an immutable commit:
+
+```bash
+# Dry-run a selective GGUF import at an immutable 40-hex commit (one exact relative path per line in paths.txt)
+shardbee curate import-hf <org>/<model>@<40-hex-commit> --files-from paths.txt --max-size 731 --pin --dry-run
+
+# Submit and wait (suggest --wait-timeout 21600 for multi-hundred-GB imports)
+shardbee curate import-hf <org>/<model>@<40-hex-commit> --files-from paths.txt --max-size 731 --pin --wait --wait-timeout 21600
+
+# Remove selective requests from shardbee:curator:hf-imports while preserving full/dataset requests and all pins
+shardbee curate clear-selective-imports --dry-run
+shardbee curate clear-selective-imports
+```
+
+- **Input & wire bounds:** `--files-from` reads at most `64 KiB` (`65,536` bytes) of strict UTF-8 text with LF endings (one exact relative path per line, no blank lines, BOM, globs, or patterns). The CLI canonicalizes the list into sorted `include_paths` on the signed `shardbee:curator:hf-imports` request: `1..128` unique safe paths, `<= 8,192` bytes of compact UTF-8 JSON, omitted entirely on full imports. Existing `20`-request and `65,536`-byte signed event limits remain unchanged; at capacity, selective insertion only rotates a proven terminal request for the matching crawler (verified by request id and identity from signed `shardbee:crawler:status`), otherwise refuses before any write.
+- **File & split rules:** Requires a non-dataset model repo at an immutable 40-hex commit. Allows `.gguf` weights and safe document/notice paths (`doc`/`license`) only; rejects non-GGUF weights, non-document sidecars, dotfiles, and blocked extensions. Requires at least one non-projector `.gguf` (root `mmproj` companions allowed). When root `LICENSE` or `README.md` exist upstream, they must be explicitly listed (never auto-included). Numbered split sets `stem-NNNNN-of-MMMMM.gguf` require strict 1-based indices `1..M` with one common denominator per folder/stem and no conflicting upstream group members. Logical byte accounting charges every selected path (including repeated LFS hashes) against caps, rate, budget, retries, and status.
+- **Immutability, limitations & failures:** Only one selection (full or a specific selected subset) is permitted per `(repo, commit)` — no new release key and no `--set-main` flag. Selected releases carry signed `ext.source = "hf_stream_selected"`, retain `origin = "huggingface"`, display `"Selected from Hugging Face"` / `"Selected GGUF files"`, set `hf_endpoint_supported = false`, suppress `AutoConfig` snippets and full-repo summary fallback, and reject mutable trusted-bridge auto-resolution locally in the proxy (directing users to a pinned commit or `shardbee pull --hf-cache`). A conflicting full/selective or differing-subset request for the same `(repo, commit)` fails with `selection_conflict` without streaming, overwriting, or changing refs; an identical selected replay returns `already_published` once primary ACKed. The first release for a repo may establish `refs.main`; later pinned imports never displace newer refs.
+- **Rollout, cleanup & rollback order:**
+  1. Upgrade the operator CLI before publishing any mixed `hf-imports` document containing `include_paths` — older strict readers reject the document wholesale; never force-init over an existing document.
+  2. Confirm the crawler is idle before merging/deploying, as bumping the crawler image tag (`crawler-v4-hf-select`, preserving `CRAWLER_IMAGE_TAG` overrides) restarts the crawler and interrupts any active stream from byte 0.
+  3. Deploy `shardbee-catalog` and `shardbee-crawler` together; verify the active tag override, new build, crawler status, `hf-imports` capacity, pins, and absence of a conflicting release for `(repo, commit)` before dry-run/submission.
+  4. `clear-selective-imports` only prunes signed request history — it does **not** cancel durable queued crawler jobs (`is_ondemand = 2`), remove pins, or withdraw published torrents. Drain all jobs including `pending_ack` before cleanup, run `clear-selective-imports --dry-run` first, and verify winning events/readback.
+  5. Do not downgrade to selection-unaware software after publishing a selected release (an unaware crawler could treat a selected release as full success); retain a selection-aware crawler or backport the selection guards and catalog labels.
+
 ---
 
 ## Dataset Curation, Imports, and Policy

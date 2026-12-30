@@ -59,6 +59,16 @@ def is_ours(signer_hex: Any, *, trusted_crawlers: Iterable[str] = frozenset()) -
     return False
 
 
+def eligible_signer_pubkeys(*, trusted_crawlers: Iterable[str] = frozenset()) -> list[str]:
+    """Return sorted normalized 64-hex official ShardBee and trusted-crawler pubkeys."""
+    out: set[str] = set()
+    for src in (OFFICIAL_PUBKEYS_HEX, trusted_crawlers):
+        for key in src:
+            if (pk := _norm_hex64(key)) is not None:
+                out.add(pk)
+    return sorted(out)
+
+
 def release_eligible(
     body: Any,
     signer_hex: Any,

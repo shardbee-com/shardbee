@@ -228,11 +228,11 @@ def has_safe_weights(files: Iterable[dict[str, Any]]) -> bool:
             or size < 0
         ):
             return False
-        if path.lower().endswith(".npz"):
+        if path.lower().endswith(".npz") or safety.pinned_runtime_pack(path) is not None:
             return False
         try:
             safety.validate_rel_path(path)
-            role = safety.classify_file_role(path)
+            role = safety.classify_file_role(path, allow_pinned_packs=False)
         except safety.SafetyError:
             return False
         if f.get("role") and f["role"] != role:

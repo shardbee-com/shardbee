@@ -1921,7 +1921,9 @@ class CatalogServer:
         rows = "".join(
             f"<li>{'[NEW] ' if m.get('is_new') else ''}"
             f'<a href="{self._model_path(m["npub"], m["repo"])}">'
-            f"{_esc_line(m['repo'])}</a> · {_esc_line(display_license_label(m['license']))} · "
+            f"{_esc_line(m['repo'])}</a>"
+            f"{' · Selected GGUF files' if m.get('selected_files') else ''} · "
+            f"{_esc_line(display_license_label(m['license']))} · "
             f"{_esc_line(m['verification_label'])} · {_fmt_bytes(m['total_bytes'])}"
             f"{(' — ' + _esc_line(m['summary'], max_len=240)) if m.get('summary') else ''}</li>"
             for m in res["items"]
@@ -1995,8 +1997,9 @@ class CatalogServer:
                 elif needs.get("donations_enabled") and m.get("torrent_download_available"):
                     links.append(f'<a href="{m_path}?rev={rev_q}#sponsor">Sponsor →</a>')
                 links_html = f" · {' · '.join(links)}" if links else ""
+                sel_part = " · Selected GGUF files" if m.get("selected_files") else ""
                 rows_html.append(
-                    f'<li><a href="{m_path}?rev={rev_q}">{_esc_line(m["repo"])}</a> · '
+                    f'<li><a href="{m_path}?rev={rev_q}">{_esc_line(m["repo"])}</a>{sel_part} · '
                     f"{_fmt_bytes(m.get('total_bytes'))}{seeder_part}{links_html}</li>"
                 )
             if rows_html:
@@ -2093,12 +2096,27 @@ class CatalogServer:
             dl_links.append(
                 "<p>External swarm may include extra files. Use ShardBee to download only the files listed in the signed release.</p>"
             )
+        if detail.get("selected_files"):
+            dl_links.append(
+                "<p>Selected GGUF files from Hugging Face, not the full repository. "
+                "Download all numbered parts of any split model and any companion projector.</p>"
+            )
         summary_html = (
             f"<p>{_esc_line(detail['summary'], max_len=500)}</p>" if detail["summary"] else ""
         )
+        hf_title = (
+            "Download selected files with ShardBee"
+            if detail.get("selected_files")
+            else "Use with Hugging Face / AI tools"
+        )
+        hf_note_p = (
+            f"<p>{_esc_line(detail['snippets']['hf_note'], max_len=400)}</p>"
+            if detail.get("selected_files") and detail["snippets"].get("hf_note")
+            else ""
+        )
         hf_section_html = (
-            "<h2>Use with Hugging Face / AI tools</h2>"
-            f"<pre>{_esc_line(detail['snippets']['pull_cmd'], max_len=400)}</pre>"
+            f"<h2>{hf_title}</h2>"
+            f"<pre>{_esc_line(detail['snippets']['pull_cmd'], max_len=400)}</pre>{hf_note_p}"
             if detail.get("pull_supported", True) and detail["snippets"].get("pull_cmd")
             else ""
         )

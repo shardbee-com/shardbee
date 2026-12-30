@@ -79,14 +79,17 @@ from shardbee.crawler.state import (
 )
 from shardbee.curator import (
     CuratorError,
+    decode_hf_job_selection,
     fetch_curator_docs_resilient,
     merge_hf_import_requests,
     merge_trust_policies,
     resolve_review_decisions,
     resolve_review_decisions_by_btih,
+    validate_hf_include_paths,
 )
 from shardbee.dataset_policy import is_dataset_repo, release_eligible
 from shardbee.licenses import normalize_license
+from shardbee.manifest import hf_release_matches_selection, jcs_canonicalize
 from shardbee.nostr.event import Event, select_winning_event
 from shardbee.nostr.keys import decode_nip19
 from shardbee.relays import validate_relay_urls
@@ -631,13 +634,23 @@ class CrawlerRunner:
             )
             if req.get("max_size_gb"):
                 max_b = min(int(req["max_size_gb"]) * 1000**3, max_b)
+            inc_json = ""
+            ondemand_mode = 1
+            if "include_paths" in req:
+                try:
+                    inc_paths = validate_hf_include_paths(req["include_paths"], normalize=False)
+                except CuratorError:
+                    continue
+                inc_json = jcs_canonicalize(inc_paths)
+                ondemand_mode = 2
             self.state.upsert_hf_job(
                 job_id=job_id,
                 request_id=str(req["request_id"]),
                 curator=str(req["curator"]),
                 repo=req_repo,
                 revision=str(req["revision"]),
-                is_ondemand=True,
+                is_ondemand=ondemand_mode,
+                include_paths_json=inc_json,
                 max_size_bytes=max_b,
                 state="queued",
                 requested_at=int(req["requested_at"]),
@@ -652,9 +665,28 @@ class CrawlerRunner:
         job_id = str(job["job_id"])
         repo = str(job["repo"])
         revision = str(job["revision"] or "main")
-        is_ondemand = bool(job.get("is_ondemand"))
         req_id = str(job.get("request_id") or "")
         curator_pk = str(job.get("curator") or "")
+        def _fail_job(reason: str, *, commit_sha: str = "", mode: int = 0) -> dict[str, Any]:
+            self.state.upsert_hf_job(
+                job_id=job_id,
+                request_id=req_id,
+                curator=curator_pk,
+                repo=repo,
+                revision=revision,
+                commit_sha=commit_sha,
+                is_ondemand=mode,
+                max_size_bytes=int(job.get("max_size_bytes") or 0),
+                state="failed",
+                reason=reason,
+                now=float(self._clock()),
+            )
+            return {"job_id": job_id, "state": "failed", "reason": reason}
+
+        try:
+            is_ondemand, selected_paths = decode_hf_job_selection(job)
+        except CuratorError as exc:
+            return _fail_job(f"invalid_selection_intent: {exc}")
         is_ds = is_dataset_repo(repo)
         ceiling = (
             min(self.config.hf_max_dataset_bytes, DEFAULT_HF_MAX_DATASET_BYTES)
@@ -678,6 +710,7 @@ class CrawlerRunner:
                 hf_endpoint=self.config.hf_endpoint,
                 max_model_bytes=eff_max_bytes,
                 allow_loopback=self.config.allow_loopback,
+                include_paths=selected_paths,
             )
         except HFSkippedError as exc:
             self.state.upsert_hf_job(
@@ -713,8 +746,11 @@ class CrawlerRunner:
         existing_rel = self.state.get_hf_release(plan.repo, plan.commit)
         if existing_rel is not None:
             ex_m_ev = Event.from_dict(json.loads(str(existing_rel["manifest_event_json"])))
+            ex_m_body = json.loads(ex_m_ev.content)
+            if not hf_release_matches_selection(ex_m_body, selected_paths=selected_paths):
+                return _fail_job("selection_conflict", commit_sha=plan.commit, mode=is_ondemand)
             if not release_eligible(
-                json.loads(ex_m_ev.content),
+                ex_m_body,
                 ex_m_ev.pubkey,
                 trusted_crawlers=(self.keypair.pubkey_hex,),
             )[0]:
@@ -746,7 +782,7 @@ class CrawlerRunner:
                     )
                     if not refs_up_to_date:
                         ref_res = await self.publisher.publish_hf_refs_update(
-                            plan.repo, plan.commit
+                            plan.repo, plan.commit, selected_paths=selected_paths
                         )
                         if ref_res["primary_acked"]:
                             st_ref, rs_ref = "published", ""
@@ -780,7 +816,7 @@ class CrawlerRunner:
                         repo=plan.repo,
                         revision=revision,
                         commit_sha=plan.commit,
-                        is_ondemand=True,
+                        is_ondemand=is_ondemand,
                         max_size_bytes=eff_max_bytes,
                         state="published",
                         bytes_done=int(existing_rel["total_bytes"]),

@@ -1618,7 +1618,10 @@ class Seedbox:
 
         for manifest_path, torrent_path in file_pairs:
             is_proto = Path(manifest_path).name.lower() in safety.ALLOWED_PROTOBUF_NAMES
-            is_model_file = Path(manifest_path.lower()).suffix in (".basalt", ".npz")
+            is_model_file = (
+                Path(manifest_path.lower()).suffix in (".basalt", ".npz")
+                or safety.pinned_runtime_pack(manifest_path) is not None
+            )
             if not is_proto and not is_model_file:
                 continue
             cand_path = (save_dir / torrent_path) if single else (save_dir / t_name / torrent_path)

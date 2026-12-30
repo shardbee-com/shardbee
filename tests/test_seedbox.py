@@ -3997,3 +3997,49 @@ def test_startup_restore_safety_error_does_not_quarantine_resume(
             assert not (ssd / "resume" / f"{btmh}.fastresume.bad").exists()
 
     asyncio.run(_run())
+
+
+@pytest.mark.timeout(30)
+def test_seedbox_completed_pinned_runtime_pack_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """D2/D3: seedbox validates completed pinned runtime packs via validate_open_file; tampered pack marked broken."""
+    import hashlib
+    import io
+
+    from shardbee.constants import MANIFEST_SCHEMA, PROFILE_NATIVE
+    from shardbee.manifest import derive_native_revision, make_torrent_file_entry
+    from shardbee.torrent.profile import finalize_hybrid_torrent, hash_sources_once, piece_length
+
+    pack, good_bytes = "models/ar.tzf.gz", b"\x1f\x8b\x08\x00" + bytes((i * 13) % 256 for i in range(32_768))
+    bad_bytes, good_sha = good_bytes[:-1] + bytes([good_bytes[-1] ^ 0xFF]), hashlib.sha256(good_bytes).hexdigest()
+    monkeypatch.setattr(safety, "PINNED_RUNTIME_PACKS", {pack: (len(good_bytes), good_sha)})
+    kp, ssd, hdd = KeyPair.generate(), tmp_path / "ssd", tmp_path / "hdd"
+    hdd.mkdir()
+
+    def _build_pack(repo: str, disk_bytes: bytes) -> tuple[object, str, str]:
+        h = hash_sources_once([(pack.split("/"), lambda: io.BytesIO(disk_bytes))], piece_length(len(disk_bytes)), compute_sums=True)
+        draft = {"schema": MANIFEST_SCHEMA, "repo": repo, "license": "MIT", "ext": {}, "files": [{"path": pack, "size": len(good_bytes), "sha256": good_sha, "role": "weights", "pieces_root": h.file_roots[pack].hex()}]}
+        rev = derive_native_revision(draft)
+        raw, _, btih, btmh = finalize_hybrid_torrent(rev, h, [])
+        body = {**draft, "revision": rev, "torrents": [{"btih": btih, "btmh": btmh, "profile": PROFILE_NATIVE, "role": "own", "file_map": {pack: pack}}], "torrent_file": make_torrent_file_entry(raw), "web_seeds": [], "trackers": []}
+        return build_manifest_event(kp, body, created_at=1_750_000_000), rev, btmh
+
+    ev_ok, rev_ok, btmh_ok = _build_pack("org/pack-ok", good_bytes)
+    ev_bad, rev_bad, btmh_bad = _build_pack("org/pack-bad", bad_bytes)
+    _stage_hybrid_files(hdd / f"btmh-{btmh_ok}", rev_ok, {pack: good_bytes})
+    _stage_hybrid_files(hdd / f"btmh-{btmh_bad}", rev_bad, {pack: bad_bytes})
+
+    async def _run() -> None:
+        cfg = SeedboxConfig(data_dir=hdd, state_dir=ssd, max_disk_bytes=parse_byte_size("50MB"), min_free_bytes=0, relays=(), publishers=(kp.pubkey_hex,), bt_listen="127.0.0.1:0", enable_dht=False, allow_loopback=True, include_primary_tracker=False, max_concurrent_admissions=4)
+        async with Seedbox(cfg, disk_free_fn=lambda _p: 500 * 1024 * 1024, local_ips_fn=lambda: frozenset({"127.0.0.1"})) as sb:
+            assert sb.engine is not None and sb.store is not None and sb.ingest_manifest_events([ev_ok, ev_bad]) == 2
+            await sb.reconcile_once()
+            for k in (btmh_ok, btmh_bad):
+                await sb.engine.wait_complete(k, timeout=15.0)
+            await sb.save_all_resume_data()
+            assert sb.engine.has_torrent(btmh_ok) and sb.store.get_swarm(btmh_ok)["completed_at"] is not None
+            bad_row = sb.store.get_swarm(btmh_bad)
+            assert not sb.engine.has_torrent(btmh_bad) and bad_row is not None and bad_row["state"] == "broken" and bad_row["completed_at"] is None
+
+    asyncio.run(_run())

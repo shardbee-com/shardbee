@@ -2669,3 +2669,80 @@ def test_hf_stream_st_alias_selection_multichunk_reuse_and_invalid_abort(tmp_pat
                 cr.close()
 
     asyncio.run(_run())
+
+
+def test_hf_stream_pinned_runtime_packs_selection_streaming_lfs_and_32mib(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """D1/D2/D3: HF selection + >32 MiB weights threshold + single-pass streaming + fail-closed LFS/data errors."""
+    from shardbee.crawler.hfstream import HFFilePlan, _iter_validated_file_stream
+
+    st_bytes, pack = _make_valid_safetensors(b"FP32", payload_bytes=4096), "models/ar.tzf.gz"
+    pack_bytes = b"\x1f\x8b\x08\x00" + bytes((i * 29) % 256 for i in range(40_000))
+    pack_sha = hashlib.sha256(pack_bytes).hexdigest()
+    yue_size, yue_sha = safety.PINNED_RUNTIME_PACKS["models/yue.tzf.gz"]
+    assert yue_size > safety.MAX_PROTOBUF_MODEL_BYTES
+
+    with _MockHFServer() as hf:
+        r_big, c_big = "org/tinyasr-big", "1" * 40
+        hf.add_repo(r_big, commit=c_big, license_tag="mit")
+        hf.add_file(r_big, c_big, "models/yue.tzf.gz", b"stub", is_lfs=True)
+        hf.size_override[(r_big, c_big, "models/yue.tzf.gz")] = yue_size
+        hf.digest_override[(r_big, c_big, "models/yue.tzf.gz")] = yue_sha
+        p_big = inspect_hf_repo(r_big, hf_endpoint=hf.base_url, max_model_bytes=10**8, allow_loopback=True)
+        assert [(f.path, f.size, f.role, f.expected_sha256) for f in p_big.files] == [("models/yue.tzf.gz", yue_size, "weights", yue_sha)]
+
+        monkeypatch.setattr(safety, "PINNED_RUNTIME_PACKS", {pack: (len(pack_bytes), pack_sha)})
+        r_ok, c_ok = "org/tinyasr-ok", "2" * 40
+        hf.add_repo(r_ok, commit=c_ok, license_tag="mit")
+        for rel, data, lfs in (
+            ("fp32/model.safetensors", st_bytes, True), ("config.json", b'{"ok":true}\n', False),
+            (pack, pack_bytes, True), ("models/AR.tzf.gz", pack_bytes, True),
+            ("models/other.tzf.gz", pack_bytes, True), ("models/tinylid.bin", b"bin", True),
+            ("models/silero_vad.onnx", b"onnx", True), ("train.py", b"print(1)\n", False),
+        ):
+            hf.add_file(r_ok, c_ok, rel, data, is_lfs=lfs)
+        plan = inspect_hf_repo(r_ok, hf_endpoint=hf.base_url, max_model_bytes=10**7, allow_loopback=True)
+        assert [(f.path, f.role) for f in plan.files] == [("config.json", "config"), ("fp32/model.safetensors", "weights"), (pack, "weights")]
+        assert plan.transfer_bytes == plan.total_bytes
+        hf.cdn_hits.clear()
+        res = stream_build_hf_torrent(plan, hf_endpoint=hf.base_url, rate_bps=0, chunk_size=16384, allow_loopback=True)
+        assert res.built.file_hashes[pack] == pack_sha and res.built.file_sizes[pack] == len(pack_bytes)
+        assert [h["path"] for h in hf.cdn_hits].count(pack) == 1
+
+        for idx, (is_lfs, sz_ov, dig_ov) in enumerate(((False, None, None), (True, len(pack_bytes) - 1, None), (True, None, "0" * 64))):
+            rb, cb = f"org/tinyasr-meta-{idx}", f"{idx + 3}" * 40
+            hf.add_repo(rb, commit=cb, license_tag="mit")
+            hf.add_file(rb, cb, "fp32/model.safetensors", st_bytes, is_lfs=True)
+            hf.add_file(rb, cb, pack, pack_bytes, is_lfs=is_lfs)
+            if sz_ov is not None: hf.size_override[(rb, cb, pack)] = sz_ov
+            if dig_ov is not None: hf.digest_override[(rb, cb, pack)] = dig_ov
+            with pytest.raises(HFSkippedError) as ei:
+                inspect_hf_repo(rb, hf_endpoint=hf.base_url, max_model_bytes=10**7, allow_loopback=True)
+            assert ei.value.reason == "pinned_pack_mismatch"
+
+        with pytest.raises(safety.SafetyError):
+            list(_iter_validated_file_stream(HFFilePlan(pack, len(pack_bytes), "weights"), iter([pack_bytes])))
+        hf.files[(r_ok, c_ok, pack)] = (pack_bytes[:-1] + bytes([pack_bytes[-1] ^ 1]), True)
+        hf.digest_override[(r_ok, c_ok, pack)] = pack_sha
+        with pytest.raises(ValueError, match="sha256 mismatch"):
+            stream_build_hf_torrent(plan, hf_endpoint=hf.base_url, rate_bps=0, chunk_size=16384, allow_loopback=True)
+
+        async def _run_bg() -> None:
+            curator_kp, blobs = KeyPair.generate(), tmp_path / "p_blobs"
+            cfg = CrawlerConfig(
+                state_dir=tmp_path / "p_state", torrent_blob_dir=blobs, relays=(),
+                curators=(curator_kp.pubkey_hex,), hf_endpoint=hf.base_url, hf_daily_budget_bytes=10**7,
+                hf_ondemand_max_model_bytes=10**7, enable_official=False, enable_academic_torrents=False,
+                enable_nostr35=False, enable_hf_trending=False, allow_loopback=True,
+            )
+            cr = CrawlerRunner(cfg, clock=lambda: 1_760_200_000.0)
+            try:
+                for rid, repo_t, exp_st, ts in (("bad-meta", "org/tinyasr-meta-0", "skipped", 1_760_200_000.0), ("bad-stream", r_ok, "failed", 1_760_200_001.0)):
+                    cr.state.upsert_hf_job(job_id=f"ondemand:{rid}", request_id=rid, curator=curator_kp.pubkey_hex, repo=repo_t, revision="main", commit_sha="", is_ondemand=True, max_size_bytes=10**7, state="queued", now=ts)
+                    assert (await cr.run_hf_cycle())["results"][0]["state"] == exp_st
+                assert not blobs.exists() or not list(blobs.iterdir())
+            finally:
+                cr.close()
+
+        asyncio.run(_run_bg())

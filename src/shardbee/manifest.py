@@ -20,6 +20,7 @@ from shardbee.constants import (
     DATASET_REFS_SCHEMA,
     DATASET_REPO_PREFIX,
     DEFAULT_HF_MAX_DATASET_BYTES,
+    HF_SELECTED_EXT_SOURCE,
     INLINE_TORRENT_MAX_BYTES,
     KIND_MANIFEST,
     KIND_NIP35_TORRENT,
@@ -438,6 +439,40 @@ def manifest_release_kind(body: dict[str, Any]) -> str:
     if body.get("hf_origin") is not None:
         return "bridged"
     return "native"
+
+
+def is_selected_hf_manifest(body: Mapping[str, Any] | None) -> bool:
+    """Return True iff *body* is a signed selective HF model manifest."""
+    if not isinstance(body, Mapping) or manifest_asset_type(body) != "model" or is_ext_btv1_manifest(body):
+        return False
+    hf, ext = body.get("hf_origin"), body.get("ext")
+    if not (isinstance(hf, Mapping) and hf.get("repo") and isinstance(ext, Mapping)):
+        return False
+    if ext.get("source") != HF_SELECTED_EXT_SOURCE:
+        return False
+    torrents = body.get("torrents")
+    if not isinstance(torrents, list) or not torrents or not isinstance(torrents[0], Mapping):
+        return False
+    return torrents[0].get("role") == "own" and torrents[0].get("profile") == PROFILE_PF_HYBRID
+
+
+def hf_release_matches_selection(
+    manifest_body: Mapping[str, Any], *, selected_paths: Sequence[str] | None
+) -> bool:
+    """Compare selected mode and exact path set against a stored signed manifest."""
+    stored_selected = is_selected_hf_manifest(manifest_body)
+    want_selected = selected_paths is not None
+    if stored_selected != want_selected:
+        return False
+    if not want_selected:
+        return True
+    raw_files = manifest_body.get("files")
+    if not isinstance(raw_files, list):
+        return False
+    stored_paths = sorted(
+        str(f["path"]) for f in raw_files if isinstance(f, Mapping) and isinstance(f.get("path"), str)
+    )
+    return len(stored_paths) == len(raw_files) and stored_paths == sorted(selected_paths)
 
 
 def serialized_event_bytes(ev: Event) -> int:
@@ -1297,6 +1332,12 @@ def verify_manifest_event(
                 or not _HEX64.match(sha)
             ):
                 raise ManifestError(f"invalid size or sha256 for {f['path']!r}")
+            if (
+                not is_dataset
+                and (pin := safety.pinned_runtime_pack(f["path"])) is not None
+                and (pin[0] <= 0 or (sz, sha) != pin)
+            ):
+                raise ManifestError(f"pinned runtime pack size/sha256 mismatch for {f['path']!r}")
             if not is_bridged and (
                 (sz > 0 and (not isinstance(proot, str) or not _HEX64.match(proot)))
                 or (sz == 0 and proot)

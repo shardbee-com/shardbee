@@ -213,7 +213,7 @@ def parse_v1_torrent(
             raise ValueError(f"invalid single-file length: {length!r}")
         safety.validate_rel_path(name)
         try:
-            role = safety.classify_file_role(name)
+            role = safety.classify_file_role(name, allow_pinned_packs=False)
             is_safe = True
         except safety.SafetyError:
             role = ""

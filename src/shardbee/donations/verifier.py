@@ -53,14 +53,13 @@ from shardbee.bounty.probe import (
     parse_probe_egress_config,
 )
 from shardbee.bounty.proof import eligible_piece_ranges
-from shardbee.cli import _pub_bounty, _sync_bounty, _verified_bounty
+from shardbee.cli import _manifest_relay_filters, _pub_bounty, _sync_bounty, _verified_bounty
 from shardbee.constants import (
     KIND_BOUNTY_ACCEPT,
     KIND_BOUNTY_OFFER,
     KIND_BOUNTY_RESPONSE,
     KIND_BOUNTY_SLOT,
     KIND_BOUNTY_VOUCHER,
-    KIND_MANIFEST,
     NOSTR_BOUNTY_TAG,
 )
 from shardbee.dataset_policy import release_eligible
@@ -350,46 +349,70 @@ class PublicVerifierService:
             return False, "budget_below_minimum"
         return True, "ok"
 
-    async def _check_offer_manifest_eligible(
+    async def _resolve_offer_manifest(
         self,
         offer: dict[str, Any],
         *,
         pool: RelayPool | None = None,
-    ) -> tuple[bool, str]:
+    ) -> tuple[Event | None, dict[str, Any] | None, str]:
         mdig = str(offer.get("manifest_digest") or "")
         btmh = str(offer.get("btmh") or "")
-        snap = self.store.get_bounty_manifest(mdig) if mdig else None
-        m_ev: Event | None = snap[0] if snap is not None else None
-        m_body: dict[str, Any] | None = snap[1] if snap is not None else None
-        from_relay = False
-        if m_body is None and pool is not None and mdig:
-            filters: list[dict[str, Any]] = []
-            m_ev_id = str(offer.get("manifest_event_id") or "")
-            if m_ev_id:
-                filters.append({"ids": [m_ev_id], "kinds": [KIND_MANIFEST], "limit": 1})
-            if btmh:
-                filters.append({"kinds": [KIND_MANIFEST], "#i": [f"btmh:{btmh}"], "limit": 10})
+        if not mdig:
+            return None, None, "manifest not found"
+        bad_reason: str | None = None
+        replace_snap = False
+
+        def _check(ev: Event, body: dict[str, Any]) -> bool:
+            nonlocal bad_reason
+            if is_ext_btv1_manifest(body) or manifest_digest(body) != mdig:
+                return False
+            if primary_torrent_entry(body).get("btmh", "") != btmh:
+                bad_reason = bad_reason or "manifest mismatch"
+                return False
+            ok, reason = release_eligible(
+                body, ev.pubkey, trusted_crawlers=self.config.trusted_crawlers
+            )
+            if not ok:
+                bad_reason = reason
+                return False
+            return True
+
+        if (snap := self.store.get_bounty_manifest(mdig)) is not None:
+            if _check(*snap):
+                return snap[0], snap[1], "ok"
+            replace_snap = True
+
+        for ev, body in self.store.list_manifests_by_hf_or_repo(asset_type=None):
+            if _check(ev, body):
+                self.store.save_bounty_manifest(mdig, btmh, ev, body, replace=replace_snap)
+                return ev, body, "ok"
+
+        if pool is not None:
+            filters = _manifest_relay_filters(
+                btmh,
+                manifest_event_id=str(offer.get("manifest_event_id") or ""),
+                trusted_crawlers=self.config.trusted_crawlers,
+            )
             if filters:
                 for ev in await pool.query(filters):
                     try:
                         cand = verify_manifest_event(ev)
                     except ManifestError:
                         continue
-                    if is_ext_btv1_manifest(cand):
-                        continue
-                    if manifest_digest(cand) == mdig:
-                        m_ev, m_body, from_relay = ev, cand, True
-                        break
-        if m_body is None or m_ev is None:
-            return False, "manifest not found"
-        if primary_torrent_entry(m_body).get("btmh", "") != btmh:
-            return False, "manifest mismatch"
-        ok, reason = release_eligible(
-            m_body, m_ev.pubkey, trusted_crawlers=self.config.trusted_crawlers
-        )
-        if ok and from_relay:
-            self.store.save_bounty_manifest(mdig, btmh, m_ev, m_body)
-        return ok, reason
+                    if _check(ev, cand):
+                        self.store.save_bounty_manifest(mdig, btmh, ev, cand, replace=replace_snap)
+                        return ev, cand, "ok"
+
+        return None, None, bad_reason or "manifest not found"
+
+    async def _check_offer_manifest_eligible(
+        self,
+        offer: dict[str, Any],
+        *,
+        pool: RelayPool | None = None,
+    ) -> tuple[bool, str]:
+        m_ev, m_body, reason = await self._resolve_offer_manifest(offer, pool=pool)
+        return (m_ev is not None and m_body is not None), reason
 
     async def discover_offers(
         self,
@@ -464,42 +487,9 @@ class PublicVerifierService:
         pool: RelayPool | None = None,
     ) -> tuple[dict[str, Any], Any] | None:
         """Load manifest & verified TorrentMeta (local/inline, or optional sha256-pinned catalog HTTPS fetch)."""
-        mdig = str(offer["manifest_digest"])
         btmh = str(offer["btmh"])
-        snap = self.store.get_bounty_manifest(mdig)
-        m_ev: Event | None = snap[0] if snap is not None else None
-        m_body: dict[str, Any] | None = snap[1] if snap is not None else None
-
-        if m_body is None and pool is not None:
-            filters: list[dict[str, Any]] = []
-            m_ev_id = str(offer.get("manifest_event_id") or "")
-            if m_ev_id:
-                filters.append({"ids": [m_ev_id], "kinds": [KIND_MANIFEST], "limit": 1})
-            filters.append({"kinds": [KIND_MANIFEST], "#i": [f"btmh:{btmh}"], "limit": 10})
-            for ev in await pool.query(filters):
-                try:
-                    cand = verify_manifest_event(ev)
-                except ManifestError:
-                    continue
-                if is_ext_btv1_manifest(cand):
-                    continue
-                if manifest_digest(cand) == mdig:
-                    ok_ds, _ = release_eligible(
-                        cand, ev.pubkey, trusted_crawlers=self.config.trusted_crawlers
-                    )
-                    if not ok_ds:
-                        return None
-                    self.store.save_bounty_manifest(mdig, btmh, ev, cand)
-                    m_ev = ev
-                    m_body = cand
-                    break
-
+        m_ev, m_body, _ = await self._resolve_offer_manifest(offer, pool=pool)
         if m_body is None or m_ev is None:
-            return None
-        ok_ds, _ = release_eligible(
-            m_body, m_ev.pubkey, trusted_crawlers=self.config.trusted_crawlers
-        )
-        if not ok_ds:
             return None
         resolved = resolve_torrent_meta_safe(
             m_body,

@@ -14,6 +14,7 @@ from urllib.parse import quote, urlsplit
 
 from shardbee import safety
 from shardbee.constants import (
+    HF_SELECTED_EXT_SOURCE,
     INLINE_TORRENT_MAX_BYTES,
     PROFILE_EXT_BTV1,
     PROFILE_OF_CANONICAL,
@@ -341,6 +342,21 @@ def load_official_registry_map(
     return out
 
 
+SELECTED_HF_ORIGIN_LABEL = "Selected from Hugging Face"
+
+
+def is_selected_hf_model(role: str, profile: str, hf_origin: Any, ext: Any) -> bool:
+    """Return True iff verified fields identify a selective HF model mirror."""
+    has_hf = isinstance(hf_origin, dict) and bool(hf_origin.get("repo"))
+    return (
+        role == "own"
+        and has_hf
+        and profile == PROFILE_PF_HYBRID
+        and isinstance(ext, dict)
+        and ext.get("source") == HF_SELECTED_EXT_SOURCE
+    )
+
+
 def classify_model_origin(
     role: str,
     profile: str,
@@ -375,6 +391,8 @@ def classify_model_origin(
     if role == "pf" and has_hf and profile == PROFILE_PF_HYBRID:
         return "pirateface", ORIGIN_LABELS["pirateface"]
     if role == "own" and has_hf and profile == PROFILE_PF_HYBRID:
+        if is_selected_hf_model(role, profile, hf_origin, ext):
+            return "huggingface", SELECTED_HF_ORIGIN_LABEL
         return "huggingface", ORIGIN_LABELS["huggingface"]
     if role == "own" and not has_hf:
         return "native", ORIGIN_LABELS["native"]

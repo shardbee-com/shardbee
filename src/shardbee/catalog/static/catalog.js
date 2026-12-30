@@ -292,7 +292,10 @@
       pirateface: "Pirate Face",
       openface: "OpenFace",
     };
-    const label = displayMap[key] || originLabel || "ShardBee Native";
+    const label =
+      key === "huggingface" && originLabel === "Selected from Hugging Face"
+        ? originLabel
+        : displayMap[key] || originLabel || "ShardBee Native";
     return el(
       "span",
       { class: "badge badge-origin badge-origin-" + key, title: originLabel || label },
@@ -873,6 +876,7 @@
       "article", { class: hasSummary ? "model-card" : "model-card model-card-no-summary" },
       el("div", { class: "badges-row" },
         originBadge(m.origin, m.origin_label, m.verified_creator, m.official_source),
+        (m.selected_files || m.origin_label === "Selected from Hugging Face") ? badge("Selected GGUF files", "info") : null,
         verBadge,
         renderSeederBadge(m),
         m.featured ? badge("Featured", "amber") : null,
@@ -939,6 +943,7 @@
         el("div", { class: "latest-meta-line" },
           el("div", { class: "badges-row" },
             originBadge(m.origin, m.origin_label, m.verified_creator, m.official_source),
+            (m.selected_files || m.origin_label === "Selected from Hugging Face") ? badge("Selected GGUF files", "info") : null,
             verificationBadge(m),
             renderSeederBadge(m)
           ),
@@ -986,6 +991,7 @@
       el("div", { class: "need-main" },
         el("div", { class: "need-top" },
           navLink(modelHref(m.npub, m.repo, m.revision), m.repo, "need-name"),
+          m.selected_files ? badge("Selected GGUF files", "info") : null,
           seederText ? el("span", { class: "badge badge-warn", text: seederText }) : null
         ),
         el("div", { class: "need-meta" },
@@ -1061,6 +1067,7 @@
       ].join("\n");
       if (bounty.model_repo.includes("/") && bounty.model_hf_endpoint_supported === false) {
         step2Note = "Note: download this model with the command above. It can't be loaded through Hugging Face tools.";
+        step2Dev = "Host all files of this release using the pinned pull and adopt-cache commands above.";
       }
     } else if (bounty) {
       step2Cmd = null;
@@ -2338,6 +2345,10 @@
         trustNotes.push(el("div", { class: "trust-note", text: "Large release — click Open in Torrent App and your torrent app fetches the file list from peers." }));
       }
     }
+    const isSelected = Boolean(m.selected_files || m.origin_label === "Selected from Hugging Face");
+    if (isSelected) {
+      trustNotes.push(el("div", { class: "trust-note", text: "Selected GGUF files from Hugging Face, not the full repository. Download every numbered part of a split model along with any vision projector you need." }));
+    }
     if (m.variant_count > 1) {
       trustNotes.push(el("div", { class: "trust-note", text: "This torrent holds several variants. Pick the files you need in your torrent app." }));
     }
@@ -2358,11 +2369,11 @@
       ? null
       : el("section", { class: "card" },
           el("div", { class: "card-header" },
-            el("h2", { class: "card-title", text: "2. Use with Hugging Face / AI tools" }),
+            el("h2", { class: "card-title", text: isSelected ? "2. Download selected files with ShardBee" : "2. Use with Hugging Face / AI tools" }),
             sn.illustrative ? badge("Sample Demo Command", "warn") : null
           ),
           sn.illustrative_note ? el("p", { class: "subtle", text: sn.illustrative_note }) : null,
-          codeSnippet("Pull directly into your Hugging Face cache", sn.pull_cmd || "", sn.pull_note),
+          codeSnippet(isSelected ? "Download all selected files with ShardBee" : "Pull directly into your Hugging Face cache", sn.pull_cmd || "", sn.pull_note),
           sn.hf_endpoint_supported && sn.hf_python
             ? codeSnippet("Use with Hugging Face tools (" + sn.hf_repo_id + ")", sn.hf_python, sn.hf_note)
             : (sn.hf_note ? el("div", { class: "banner banner-info", text: sn.hf_note }) : null)
@@ -2636,6 +2647,7 @@
         ),
         el("div", { class: "badges-row" },
           originBadge(m.origin, m.origin_label, m.verified_creator, m.official_source),
+          isSelected ? badge("Selected GGUF files", "info") : null,
           badge(m.verification_label, verTone),
           renderSeederBadge(m),
           el("span", { class: "badge badge-license", title: licLabel, text: licLabel }),

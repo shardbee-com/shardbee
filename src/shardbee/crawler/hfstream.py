@@ -34,6 +34,11 @@ from shardbee.constants import (
     TORRENT_BLOB_MAX_BYTES,
 )
 from shardbee.crawler.policy import merge_crawler_trackers
+from shardbee.curator import (
+    CuratorError,
+    parse_gguf_split_path,
+    validate_hf_include_paths,
+)
 from shardbee.licenses import dataset_license_from_hf, extract_hf_license
 from shardbee.manifest import (
     DatasetPolicyError,
@@ -97,6 +102,10 @@ class HFStreamCancelledError(HFStreamError):
     """Raised when a stop signal interrupts an in-flight HF stream cleanly."""
 
 
+class HFSelectionConflictError(HFStreamError):
+    """Raised when a request conflicts with an existing release's selection mode or path set."""
+
+
 @dataclass(frozen=True)
 class HFFilePlan:
     path: str
@@ -123,6 +132,7 @@ class HFRepoPlan:
     size_category: str | None = None
     skipped_files: int = 0
     skipped_bytes: int = 0
+    include_paths: tuple[str, ...] = ()
 
     @property
     def transfer_bytes(self) -> int:
@@ -215,6 +225,60 @@ def compute_weights_set_sha256(files: Sequence[HFFilePlan]) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
+_GGUF_MALFORMED_BASE_RE = re.compile(r"\A(?P<base>.+)-[^/-]+-of-[^/-]+\Z", re.IGNORECASE)
+
+
+def _select_exact_siblings(
+    norm_repo: str, raw_siblings: Sequence[Any], want_paths: tuple[str, ...]
+) -> list[dict[str, Any]]:
+    want_set = set(want_paths)
+    split_groups = {
+        parsed[0]: parsed[2]
+        for path in want_paths
+        if (parsed := parse_gguf_split_path(path)) is not None
+    }
+    matched: dict[str, dict[str, Any]] = {}
+    for item in raw_siblings:
+        rfn = item.get("rfilename") if isinstance(item, dict) else None
+        if not isinstance(rfn, str) or not rfn:
+            continue
+        if "/" not in rfn and rfn.lower() in ("license", "readme.md") and rfn not in want_set:
+            raise HFSkippedError(
+                "missing_required_root_doc", f"{norm_repo} requires explicit selection of root {rfn}"
+            )
+        if rfn in want_set:
+            if rfn in matched:
+                raise HFSkippedError("duplicate_upstream_sibling", f"duplicate sibling {rfn}")
+            matched[rfn] = item
+        if split_groups and rfn.lower().endswith(".gguf"):
+            try:
+                up = parse_gguf_split_path(rfn)
+            except CuratorError:
+                parts = rfn.split("/")
+                m_bad = _GGUF_MALFORMED_BASE_RE.match(parts[-1][:-5])
+                if (
+                    m_bad is not None
+                    and ("/".join(parts[:-1]).casefold(), m_bad.group("base").casefold())
+                    in split_groups
+                ):
+                    raise HFSkippedError(
+                        "conflicting_gguf_split_group", f"{norm_repo}/{rfn} conflicts with split set"
+                    ) from None
+            else:
+                if (
+                    up is not None
+                    and up[0] in split_groups
+                    and (up[2] != split_groups[up[0]] or rfn not in want_set)
+                ):
+                    raise HFSkippedError(
+                        "conflicting_gguf_split_group", f"{norm_repo}/{rfn} conflicts with split set"
+                    )
+    missing = [p for p in want_paths if p not in matched]
+    if missing:
+        raise HFSkippedError("missing_selected_paths", f"{norm_repo} missing {', '.join(missing[:5])}")
+    return [matched[p] for p in want_paths]
+
+
 def inspect_hf_repo(
     repo: str,
     *,
@@ -225,6 +289,7 @@ def inspect_hf_repo(
     allow_loopback: bool = False,
     timeout: float = 20.0,
     resolver: Callable[[str, int], Any] | None = None,
+    include_paths: Sequence[str] | None = None,
 ) -> HFRepoPlan:
     """Fetch pinned HF commit metadata (?blobs=true), enforce access & safe-file policy, return HFRepoPlan."""
     if repo_type not in ("model", "dataset"):
@@ -257,6 +322,22 @@ def inspect_hf_repo(
         or "openface.co" in rev_clean.lower()
     ):
         raise HFSkippedError("invalid_revision", f"invalid HF revision: {revision!r}")
+
+    want_paths: tuple[str, ...] | None = None
+    if include_paths is not None:
+        if is_ds:
+            raise HFSkippedError(
+                "selective_dataset_unsupported", "selective import is not supported for datasets"
+            )
+        if not _HEX40_RE.match(rev_clean):
+            raise HFSkippedError(
+                "selective_requires_commit",
+                f"selective import requires a 40-hex commit revision, got {revision!r}",
+            )
+        try:
+            want_paths = tuple(validate_hf_include_paths(list(include_paths), normalize=False))
+        except CuratorError as exc:
+            raise HFSkippedError("invalid_include_paths", str(exc)) from exc
 
     base = hf_endpoint.rstrip("/")
     api_seg = "datasets" if is_ds else "models"
@@ -295,6 +376,16 @@ def inspect_hf_repo(
     commit = str(doc.get("sha") or "").strip().lower()
     if not _HEX40_RE.match(commit):
         raise HFSkippedError("missing_commit_sha", f"{norm_repo} missing valid 40-hex commit sha")
+    if want_paths is not None:
+        if commit != rev_clean:
+            raise HFSkippedError(
+                "commit_mismatch", f"{norm_repo} returned commit {commit} != requested {rev_clean}"
+            )
+        doc_id = doc.get("id")
+        if isinstance(doc_id, str) and doc_id.strip() and doc_id.strip() != norm_repo:
+            raise HFSkippedError(
+                "repo_mismatch", f"HF metadata id {doc_id!r} != requested {norm_repo!r}"
+            )
 
     if is_ds:
         lic, is_open = dataset_license_from_hf(doc)
@@ -394,10 +485,15 @@ def inspect_hf_repo(
             f"{norm_repo} has too many siblings ({len(raw_siblings)} > {MAX_HF_SIBLINGS})"
         )
 
+    siblings_to_inspect = (
+        _select_exact_siblings(norm_repo, raw_siblings, want_paths)
+        if want_paths is not None
+        else raw_siblings
+    )
     selected: list[HFFilePlan] = []
     skipped_unsafe: list[str] = []
     seen_paths: set[str] = set()
-    for item in raw_siblings:
+    for item in siblings_to_inspect:
         if not isinstance(item, dict):
             continue
         rfn = item.get("rfilename")
@@ -415,6 +511,16 @@ def inspect_hf_repo(
             continue
 
         lfs = item.get("lfs") if isinstance(item.get("lfs"), dict) else None
+        try:
+            pinned_lfs = safety.verify_pinned_pack_lfs_metadata(rfn, lfs)
+        except safety.SafetyError as exc:
+            raise HFSkippedError("pinned_pack_mismatch", f"{norm_repo}/{exc}") from exc
+        if pinned_lfs is not None:
+            seen_paths.add(rfn)
+            selected.append(
+                HFFilePlan(path=rfn, size=pinned_lfs[0], role=role, expected_sha256=pinned_lfs[1])
+            )
+            continue
         raw_size = lfs.get("size") if lfs is not None else None
         if raw_size is None:
             raw_size = item.get("size")
@@ -468,6 +574,8 @@ def inspect_hf_repo(
 
     if not selected:
         raise HFSkippedError("no_safe_files", f"{norm_repo} has zero safe allowlisted files")
+    if want_paths is not None and len(selected) != len(want_paths):
+        raise HFSkippedError("missing_selected_paths", f"{norm_repo} failed to resolve all paths")
     try:
         safety.validate_path_set([f.path for f in selected])
     except safety.SafetyError as exc:
@@ -510,6 +618,7 @@ def inspect_hf_repo(
         weights_set_sha256=compute_weights_set_sha256(selected),
         downloads=max(0, dl_int),
         skipped_unsafe=tuple(skipped_unsafe),
+        include_paths=want_paths or (),
     )
 
 
@@ -906,6 +1015,12 @@ def _iter_validated_file_stream(fplan: HFFilePlan, raw_iter: Iterator[bytes]) ->
     size = fplan.size
     lower_name = Path(rel_path).name.lower()
     suffix = Path(rel_path.lower()).suffix
+
+    if (pin := safety.pinned_runtime_pack(rel_path)) is not None:
+        if pin[0] <= 0 or size != pin[0] or fplan.expected_sha256 != pin[1] or fplan.expected_git_sha1 is not None:
+            raise safety.SafetyError(f"{rel_path}: pinned runtime pack metadata mismatch")
+        yield from raw_iter
+        return
 
     if suffix in safety.SAFETENSORS_EXTENSIONS:
         hdr_buf = bytearray()

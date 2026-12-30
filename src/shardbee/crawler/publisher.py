@@ -16,13 +16,14 @@ from shardbee.constants import (
     DATASET_MANIFEST_SCHEMA,
     DEFAULT_CRAWLER_PUBLISH_PACE_S,
     DEFAULT_TORRENT_BLOB_BASE_URL,
+    HF_SELECTED_EXT_SOURCE,
     INLINE_TORRENT_MAX_BYTES,
     MANIFEST_MAX_EVENT_BYTES,
     MANIFEST_SCHEMA,
     PROFILE_PF_HYBRID,
     TORRENT_BLOB_MAX_BYTES,
 )
-from shardbee.crawler.hfstream import HFSkippedError, HFStreamResult
+from shardbee.crawler.hfstream import HFSelectionConflictError, HFSkippedError, HFStreamResult
 from shardbee.crawler.policy import (
     CrawledCandidate,
     candidate_fingerprint,
@@ -33,7 +34,9 @@ from shardbee.crawler.state import CrawlerState, atomic_write_bytes, utc_day_buc
 from shardbee.curator import (
     JCS_MAX_INT,
     MAX_LICENSE_LEN as CURATOR_MAX_LICENSE_LEN,
+    CuratorError,
     build_crawler_status_event,
+    decode_hf_job_selection,
 )
 from shardbee.dataset_policy import release_eligible
 from shardbee.licenses import normalize_license
@@ -43,6 +46,7 @@ from shardbee.manifest import (
     build_manifest_event,
     build_refs_event,
     fit_dataset_manifest_event,
+    hf_release_matches_selection,
     jcs_canonicalize,
     make_torrent_file_entry,
     manifest_asset_type,
@@ -318,14 +322,26 @@ class CrawlerPublisher:
             rel = self.state.get_hf_release(str(job["repo"]), str(job.get("commit_sha") or ""))
             if rel is None:
                 continue
+            ondemand_mode = int(job.get("is_ondemand") or 0)
+            rel_body = json.loads(
+                Event.from_dict(json.loads(str(rel["manifest_event_json"]))).content
+            )
+            try:
+                ondemand_mode, selected_paths = decode_hf_job_selection(job)
+                sel_ok = hf_release_matches_selection(rel_body, selected_paths=selected_paths)
+            except CuratorError as exc:
+                sel_ok, new_state, new_reason = False, "failed", f"invalid_selection_intent: {exc}"
+            else:
+                new_state, new_reason = ("failed", "selection_conflict") if not sel_ok else ("", "")
             m_id = str(rel["manifest_event_id"])
             r_id = str(rel.get("refs_event_id") or "")
-            if m_id and self._primary_relay_acked(m_id, r_id):
-                new_state, new_reason = "published", ""
-            elif perm_msg := self._primary_permanent_rejection(m_id, r_id):
-                new_state, new_reason = "failed", perm_msg
-            else:
-                continue
+            if sel_ok:
+                if m_id and self._primary_relay_acked(m_id, r_id):
+                    new_state, new_reason = "published", ""
+                elif perm_msg := self._primary_permanent_rejection(m_id, r_id):
+                    new_state, new_reason = "failed", perm_msg
+                else:
+                    continue
             self.state.upsert_hf_job(
                 job_id=str(job["job_id"]),
                 request_id=str(job.get("request_id", "")),
@@ -333,13 +349,13 @@ class CrawlerPublisher:
                 repo=str(job["repo"]),
                 revision=str(job.get("revision", "")),
                 commit_sha=str(job.get("commit_sha", "")),
-                is_ondemand=bool(job.get("is_ondemand")),
+                is_ondemand=ondemand_mode,
                 max_size_bytes=int(job.get("max_size_bytes", 0)),
                 state=new_state,
                 bytes_done=int(job.get("bytes_total", 0)),
                 bytes_total=int(job.get("bytes_total", 0)),
-                btih=str(rel["btih"]),
-                btmh=str(rel["btmh"]),
+                btih="" if not sel_ok else str(rel["btih"]),
+                btmh="" if not sel_ok else str(rel["btmh"]),
                 reason=new_reason,
                 requested_at=int(job.get("requested_at", 0)),
                 now=now,
@@ -612,7 +628,10 @@ class CrawlerPublisher:
                 entry["pieces_root"] = built.file_roots[fp.path]
             files_entries.append(entry)
 
-        ext_meta: dict[str, Any] = {"source": "hf_stream"}
+        selected_paths = plan.include_paths or None
+        ext_meta: dict[str, Any] = {
+            "source": HF_SELECTED_EXT_SOURCE if selected_paths is not None else "hf_stream"
+        }
         clean_summary = (plan.summary or "").strip()
         if clean_summary:
             ext_meta["summary"] = clean_summary
@@ -664,6 +683,10 @@ class CrawlerPublisher:
         existing_rel = self.state.get_hf_release(plan.repo, plan.commit)
         if existing_rel is not None:
             prev_m = Event.from_dict(json.loads(str(existing_rel["manifest_event_json"])))
+            if not hf_release_matches_selection(
+                json.loads(prev_m.content), selected_paths=selected_paths
+            ):
+                raise HFSelectionConflictError("selection_conflict")
             ts = max(ts, prev_m.created_at + 1)
 
         if is_ds:
@@ -775,13 +798,17 @@ class CrawlerPublisher:
             "reject_reason": reject_reason,
         }
 
-    async def publish_hf_refs_update(self, repo: str, commit_sha: str) -> dict[str, Any]:
+    async def publish_hf_refs_update(
+        self, repo: str, commit_sha: str, *, selected_paths: Sequence[str] | None = None
+    ) -> dict[str, Any]:
         """Publish a monotonic Kind 33004 refs.main update for an already-stored HF release without re-streaming (Round 2 Item 5)."""
         rel = self.state.get_hf_release(repo, commit_sha)
         if rel is None:
             raise KeyError(f"HF release not found: {repo}@{commit_sha}")
         manifest_ev = Event.from_dict(json.loads(str(rel["manifest_event_json"])))
         m_body = json.loads(manifest_ev.content)
+        if not hf_release_matches_selection(m_body, selected_paths=selected_paths):
+            raise HFSelectionConflictError("selection_conflict")
         ok_el, rsn_el = release_eligible(
             m_body, manifest_ev.pubkey, trusted_crawlers=(self.keypair.pubkey_hex,)
         )

@@ -108,7 +108,7 @@ class VerifiedStreamer:
 
     def __init__(self, *, store: Any, chunk_size: int = _STREAM_CHUNK) -> None:
         self._chunk_size, self._store = max(1, chunk_size), store
-        self._validated_headers: set[tuple[str, str, str]] = set()
+        self._validated_headers: set[tuple[str, str, str, str]] = set()
 
     def invalidate(self, btmh: str) -> None:
         self._validated_headers = {k for k in self._validated_headers if k[0] != btmh}
@@ -154,13 +154,18 @@ class VerifiedStreamer:
         meta: TorrentMeta,
         *,
         timeout: float = 60.0,
+        keep_pieces: tuple[int, int] | None = None,
     ) -> dict[int, bytes]:
-        """Validate safetensors/GGUF/Basalt/NPZ/protobuf/text header BEFORE sending any byte."""
+        """Validate safetensors/GGUF/Basalt/NPZ/pinned-pack/protobuf/text header BEFORE sending any byte."""
         safety.classify_file_role(rel_path)
-        suffix = Path(rel_path.lower()).suffix
+        suffix, pin = Path(rel_path.lower()).suffix, safety.pinned_runtime_pack(rel_path)
+        if pin is not None and (pin[0] <= 0 or file_size != pin[0]):
+            raise safety.SafetyError(
+                f"{rel_path}: pinned runtime pack size mismatch ({file_size} != {pin[0]})"
+            )
         if file_size == 0 and suffix in (*safety.SAFETENSORS_EXTENSIONS, ".basalt", ".npz"):
             raise safety.SafetyError(f"empty {suffix} file rejected: {rel_path}")
-        cache_key = (meta.btmh, torrent_path, rel_path)
+        cache_key = (meta.btmh, torrent_path, rel_path, pin[1] if pin is not None else "")
         cached_pieces: dict[int, bytes] = {}
         if cache_key in self._validated_headers or file_size == 0:
             return cached_pieces
@@ -172,7 +177,23 @@ class VerifiedStreamer:
 
         p0 = await self._read_verified_piece(reader, key, torrent_path, 0, file_size, meta, timeout)
         cached_pieces[0] = p0
-        if suffix in safety.SAFETENSORS_EXTENSIONS:
+        if pin is not None:
+            h, seen, p_idx = hashlib.sha256(p0), len(p0), 1
+            if keep_pieces is not None and not (keep_pieces[0] <= 0 <= keep_pieces[1]):
+                cached_pieces.pop(0, None)
+            while seen < file_size:
+                nxt = await self._read_verified_piece(
+                    reader, key, torrent_path, p_idx, file_size, meta, timeout
+                )
+                h.update(nxt)
+                seen += len(nxt)
+                if keep_pieces is None or (keep_pieces[0] <= p_idx <= keep_pieces[1]):
+                    cached_pieces[p_idx] = nxt
+                p_idx += 1
+            if seen != pin[0] or h.hexdigest() != pin[1]:
+                cached_pieces.clear()
+                raise safety.SafetyError(f"{rel_path}: pinned runtime pack sha256 mismatch")
+        elif suffix in safety.SAFETENSORS_EXTENSIONS:
             needed = safety.safetensors_header_needed_bytes(p0[:8])
             if needed > file_size:
                 raise safety.SafetyError(
@@ -261,8 +282,14 @@ class VerifiedStreamer:
             "X-Content-Type-Options": "nosniff",
             "Cross-Origin-Resource-Policy": "same-origin",
         }
+        pin = safety.pinned_runtime_pack(rel_path)
+        cache_key = (meta.btmh, torrent_path, rel_path, pin[1] if pin is not None else "")
         try:
             safety.classify_file_role(rel_path)
+            if pin is not None and (
+                pin[0] <= 0 or file_size != pin[0] or expected_sha256 != pin[1]
+            ):
+                raise safety.SafetyError(f"{rel_path}: pinned runtime pack size/sha256 mismatch")
             if file_size == 0:
                 suffix = Path(rel_path.lower()).suffix
                 if suffix in (*safety.SAFETENSORS_EXTENSIONS, ".basalt", ".npz"):
@@ -298,22 +325,25 @@ class VerifiedStreamer:
                     200,
                     {**base_headers, "Content-Length": str(file_size)},
                 )
+            plen = meta.piece_length
+            p_start, p_end = start // plen, end // plen
             prefetched = await self.ensure_header_valid(
-                reader, key, torrent_path, rel_path, file_size, meta, timeout=timeout
+                reader, key, torrent_path, rel_path, file_size, meta,
+                timeout=timeout, keep_pieces=(p_start, p_end),
             )
         except (safety.SafetyError, StreamIntegrityError) as exc:
-            self._validated_headers.discard((meta.btmh, torrent_path, rel_path))
+            self._validated_headers.discard(cache_key)
             if on_integrity_failure is not None:
                 on_integrity_failure()
             return web.json_response({"error": f"verification failed: {exc}"}, status=502)
 
         resp = web.StreamResponse(status=status, headers=headers)
         await resp.prepare(request)
-        plen = meta.piece_length
-        p_start, p_end, is_full = start // plen, end // plen, (start == 0 and end == file_size - 1)
+        is_full = start == 0 and end == file_size - 1
         need_full_validate = (
             is_full
             and file_size <= _MAX_FULL_TEXT_VALIDATE
+            and pin is None
             and Path(rel_path.lower()).suffix
             not in (*safety.SAFETENSORS_EXTENSIONS, ".gguf", ".basalt", ".npz")
         )
@@ -360,7 +390,7 @@ class VerifiedStreamer:
             if isinstance(exc, (StreamIntegrityError, safety.SafetyError)):
                 if record_failure:
                     self._store.mark_file_failed(meta.btmh, rel_path, expected_sha256)
-                self._validated_headers.discard((meta.btmh, torrent_path, rel_path))
+                self._validated_headers.discard(cache_key)
                 if on_integrity_failure is not None:
                     on_integrity_failure()
             resp.force_close()

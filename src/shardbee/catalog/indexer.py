@@ -60,6 +60,7 @@ from shardbee.catalog.downloads import (
     build_magnet_uri,
     classify_model_origin,
     is_public_https_webseed,
+    is_selected_hf_model,
     load_official_registry_map,
     safe_torrent_filename,
     validate_downloadable_torrent,
@@ -122,6 +123,7 @@ from shardbee.manifest import (
     PinConflictError,
     dataset_loading_call,
     is_ext_btv1_manifest,
+    is_selected_hf_manifest,
     manifest_asset_type,
     primary_torrent_entry,
     serialized_event_bytes,
@@ -593,12 +595,13 @@ def _resolve_display_summary(
     hf_repo: Any,
     hf_commit: Any,
     selected_revision: str,
+    allow_hf_snapshot_fallback: bool = True,
 ) -> str:
     """Resolve display summary from explicit manifest text or read-only HF snapshot fallback (D3)."""
     explicit = scrub_text(raw_summary or "", max_len=max_len)
     if is_author_byline(explicit):  # older HF imports picked up the README author line
         explicit = ""
-    if explicit or is_ext_v1:
+    if explicit or is_ext_v1 or not allow_hf_snapshot_fallback:
         return explicit
     if not isinstance(hf_repo, str) or not hf_repo or contains_openface(hf_repo):
         return ""
@@ -739,6 +742,7 @@ def build_model_snippets(
     hf_origin: dict[str, Any] | None,
     mode: str = "live",
     is_ext_v1: bool = False,
+    is_selected_hf: bool = False,
 ) -> dict[str, Any]:
     """Generate proxy-accurate zero-config pull and HF_ENDPOINT snippets matching proxy/server.py:563-573 (D5/F7/M8)."""
     if is_ext_v1:
@@ -773,6 +777,23 @@ def build_model_snippets(
         else None,
     }
     hf_repo = hf_origin.get("repo") if isinstance(hf_origin, dict) else None
+    if is_selected_hf:
+        return {
+            **base,
+            "kind": "bridged_selected",
+            "pull_note": (
+                "Selected GGUF files from Hugging Face. This command downloads all selected files "
+                "in this release, including all numbered parts of split GGUF sets and selected companions."
+            ),
+            "hf_endpoint_supported": False,
+            "hf_repo_id": None,
+            "hf_python": None,
+            "hf_note": (
+                "Selected GGUF files mirror only the listed files from Hugging Face, not the full "
+                "repository. Download all selected parts with the pull command above, or pick all "
+                "numbered parts of a split GGUF set and any companion projector in your torrent app."
+            ),
+        }
     if isinstance(hf_repo, str) and hf_repo and not contains_openface(hf_repo):
         return {
             **base,
@@ -2574,9 +2595,15 @@ class CatalogIndexer:
                 matched.append(key)
                 if primary_meta is None:
                     hf_repo = r.get("hf_repo")
+                    is_selected = is_selected_hf_model(
+                        str(r.get("role") or "own"),
+                        str(r.get("profile") or ""),
+                        {"repo": hf_repo} if isinstance(hf_repo, str) and hf_repo else None,
+                        {"source": r.get("ext_source")} if r.get("ext_source") else None,
+                    )
                     hf_ok = (
                         False
-                        if row_asset == "dataset"
+                        if (row_asset == "dataset" or is_selected)
                         else (
                             bool(
                                 isinstance(hf_repo, str)
@@ -2834,6 +2861,7 @@ class CatalogIndexer:
         proj_cache_key: tuple[Any, ...] | None = None,
         coverage_flags: tuple[bool, bool, bool] | None = None,
         revoked_edges_out: list[int] | None = None,
+        dataset_only_btmhs: frozenset[str] | Callable[[], frozenset[str]] | None = None,
     ) -> tuple[dict[str, Any], list[tuple[str, str, str]]] | None:
         offer = _parse_stored_offer(offer_ev)
         if offer is None:
@@ -2907,8 +2935,16 @@ class CatalogIndexer:
         if is_dataset_repo(offer.get("repo")) or offer_ev.id in self._dataset_offer_event_ids:
             if not is_ds_match:
                 return None
-        elif not matched_releases and len(btmh) == 64 and btmh in self.store.dataset_only_btmhs():
-            return None
+        elif not matched_releases and len(btmh) == 64:
+            ds_btmhs = (
+                self.store.dataset_only_btmhs()
+                if dataset_only_btmhs is None
+                else dataset_only_btmhs()
+                if callable(dataset_only_btmhs)
+                else dataset_only_btmhs
+            )
+            if btmh in ds_btmhs:
+                return None
 
         slots_filled = int(agg["slots_filled"])
         assigned_indices: frozenset[int] = agg.get("assigned_indices", frozenset())
@@ -3176,6 +3212,13 @@ class CatalogIndexer:
         cov_map = self.store.get_all_bounty_coverage()
         manifest_fp = (fp[2], fp[3])
         seen_bids: set[str] = set()
+        ds_only_btmhs: frozenset[str] | None = None
+
+        def _ds_only_btmhs() -> frozenset[str]:
+            nonlocal ds_only_btmhs
+            if ds_only_btmhs is None:
+                ds_only_btmhs = self.store.dataset_only_btmhs()
+            return ds_only_btmhs
 
         for offer_batch in self.store.catalog_iter_bounty_offers_paged(
             batch_rows=OFFER_PAGE_ROWS,
@@ -3199,6 +3242,7 @@ class CatalogIndexer:
                     proj_cache_key=proj_ckey,
                     coverage_flags=cov_flags,
                     revoked_edges_out=rev_edges,
+                    dataset_only_btmhs=_ds_only_btmhs,
                 )
                 if proj is None:
                     continue
@@ -3658,10 +3702,13 @@ class CatalogIndexer:
         official_source, ext_origin = self._ext_source_fields(
             is_ext_v1=is_ext_v1, origin=origin, btih=btih, ext=ext
         )
-        hf_endpoint_supported = False if is_ext_v1 else (bool(hf_repo_val) or ("/" not in repo))
+        is_selected_hf = (not is_ext_v1) and is_selected_hf_model(role, profile, hf_raw, ext)
+        hf_endpoint_supported = (
+            False if (is_ext_v1 or is_selected_hf) else (bool(hf_repo_val) or ("/" not in repo))
+        )
         hf_repo_id = (
             None
-            if is_ext_v1
+            if (is_ext_v1 or is_selected_hf)
             else (hf_repo_val if hf_repo_val else (f"{npub}/{repo}" if "/" not in repo else None))
         )
         has_inline = False if is_ext_v1 else bool(row.get("has_inline_torrent"))
@@ -3731,6 +3778,7 @@ class CatalogIndexer:
             "profile": profile,
             "origin": origin,
             "origin_label": origin_label,
+            "selected_files": is_selected_hf,
             "official_source": official_source,
             "ext_origin": ext_origin,
             "has_inline_torrent": has_inline,
@@ -3752,6 +3800,7 @@ class CatalogIndexer:
                     hf_repo=raw_hf_repo,
                     hf_commit=None if is_ext_v1 else row.get("hf_commit"),
                     selected_revision=str(row["revision"]),
+                    allow_hf_snapshot_fallback=not is_selected_hf,
                 ),
                 240,
             ),
@@ -4963,6 +5012,7 @@ class CatalogIndexer:
             if torrent_dl_ok
             else None
         )
+        is_selected_hf = is_selected_hf_manifest(body)
         snippets = build_model_snippets(
             npub=npub,
             repo=repo,
@@ -4970,6 +5020,7 @@ class CatalogIndexer:
             hf_origin=hf_origin,
             mode=self.config.mode,
             is_ext_v1=is_ext_v1,
+            is_selected_hf=is_selected_hf,
         )
         raw_parent = body.get("parent_revision")
         parent_rev = (
@@ -5077,6 +5128,7 @@ class CatalogIndexer:
             "profile": profile,
             "origin": origin,
             "origin_label": origin_label,
+            "selected_files": is_selected_hf,
             "official_source": official_source,
             "ext_origin": ext_origin,
             "btih": btih,
@@ -5098,6 +5150,7 @@ class CatalogIndexer:
                 hf_repo=hf_origin.get("repo") if hf_origin is not None else None,
                 hf_commit=hf_origin.get("commit") if hf_origin is not None else None,
                 selected_revision=revision,
+                allow_hf_snapshot_fallback=not is_selected_hf,
             ),
             "file_count": len(files),
             "total_bytes": total_bytes,

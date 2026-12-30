@@ -982,6 +982,7 @@ class DonationPublisher:
             quote.offer_body["btmh"],
             m_ev,
             m_body,
+            replace=True,
         )
         self.store.upsert_bounty_event(offer_ev, quote.bounty_id)
 

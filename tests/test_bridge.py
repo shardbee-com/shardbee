@@ -1043,3 +1043,64 @@ def test_bridge_import_hf_basalt_npz_drops_caps_digest_has_lfs_and_existing_pins
             assert set(r_st.skipped_unsafe) >= {"modeling.py", "weights.bin"}
 
     asyncio.run(_run())
+
+
+def test_bridge_pinned_runtime_packs_lfs_fail_closed_and_old_pin_preservation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """D2/D3: bridge imports pinned pack with matching LFS, fails closed on bad LFS/data, preserves old pins."""
+    from shardbee import safety
+    from shardbee.bridge import hf as bridge_hf
+
+    pack, pack_bytes = "models/ar.tzf.gz", b"\x1f\x8b\x08\x00" + bytes((i * 17) % 256 for i in range(4096))
+    pack_sha, st_bytes, cfg_bytes, kp = hashlib.sha256(pack_bytes).hexdigest(), _make_safetensors(128, seed=21), b'{"ok":true}\n', KeyPair.generate()
+    monkeypatch.setattr(safety, "PINNED_RUNTIME_PACKS", {pack: (len(pack_bytes), pack_sha)})
+
+    async def _run() -> None:
+        with FakeHF() as fake_hf:
+            def _imp(r: str, tag: str, **kw: Any) -> Any:
+                return import_hf(r, paths=get_paths(tmp_path / tag), keypair=kp, hf_base=fake_hf.base_url, allow_loopback=True, stage_into_daemon=False, notify_daemon=False, **kw)
+
+            repo, commit = "org/tinyasr-bridge", "1" * 40
+            fake_hf.configure_repo(repo, default_commit=commit, license_name="mit")
+            for rel, data, lfs in (
+                ("model.safetensors", st_bytes, True), ("config.json", cfg_bytes, False), (pack, pack_bytes, True),
+                ("models/AR.tzf.gz", pack_bytes, True), ("models/other.tzf.gz", pack_bytes, True),
+                ("models/tinylid.bin", b"bin", True), ("models/silero_vad.onnx", b"onnx", True),
+            ):
+                fake_hf.add_file(repo, commit, rel, data, is_lfs=lfs)
+            res = await _imp(repo, "b_ok")
+            assert [(f["path"], f["role"]) for f in json.loads(res.manifest_event.content)["files"]] == [
+                ("config.json", "config"), ("model.safetensors", "weights"), (pack, "weights"),
+            ]
+            assert set(res.skipped_unsafe) >= {"models/AR.tzf.gz", "models/other.tzf.gz", "models/tinylid.bin", "models/silero_vad.onnx"}
+
+            repo_nl, c_nl = "org/tinyasr-nonlfs", "2" * 40
+            fake_hf.configure_repo(repo_nl, default_commit=c_nl, license_name="mit")
+            fake_hf.add_file(repo_nl, c_nl, "model.safetensors", st_bytes, is_lfs=True)
+            fake_hf.add_file(repo_nl, c_nl, pack, pack_bytes, is_lfs=False)
+            with pytest.raises(safety.SafetyError):
+                await _imp(repo_nl, "b_nl")
+            orig_fetch = bridge_hf._fetch_hf_meta
+            for mut_lfs in ({"size": len(pack_bytes) - 1, "sha256": pack_sha}, {"size": len(pack_bytes), "sha256": "0" * 64}):
+                def _bad_meta(b: str, r: str, rv: str, _m: dict[str, Any] = mut_lfs, **kw: Any) -> dict[str, Any]:
+                    doc = orig_fetch(b, r, rv, **kw)
+                    for sib in doc["siblings"]:
+                        if sib["rfilename"] == pack:
+                            sib["lfs"] = dict(_m)
+                    return doc
+                monkeypatch.setattr(bridge_hf, "_fetch_hf_meta", _bad_meta)
+                with pytest.raises(safety.SafetyError):
+                    await _imp(repo, f"b_m_{mut_lfs['size']}")
+            monkeypatch.setattr(bridge_hf, "_fetch_hf_meta", orig_fetch)
+
+            repo_p, c_p = "org/tinyasr-oldpin", "3" * 40
+            fake_hf.configure_repo(repo_p, default_commit=c_p, license_name="mit")
+            fake_hf.add_file(repo_p, c_p, "config.json", cfg_bytes, is_lfs=False)
+            first = await _imp(repo_p, "b_pin", created_at=1_760_000_000)
+            fake_hf.add_file(repo_p, c_p, pack, pack_bytes, is_lfs=True)
+            second = await _imp(repo_p, "b_pin", created_at=1_760_000_100)
+            assert second.btmh == first.btmh and pack in second.skipped_unsafe
+            assert [f["path"] for f in json.loads(second.manifest_event.content)["files"]] == ["config.json"]
+
+    asyncio.run(_run())

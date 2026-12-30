@@ -21,6 +21,7 @@ from shardbee.manifest import (
     ManifestError,
     PinConflictError,
     UnsupportedReleaseKindError,
+    is_selected_hf_manifest,
     primary_torrent_entry,
 )
 from shardbee.names import NameResolver, ResolvedName, ResolutionError
@@ -31,6 +32,7 @@ from shardbee.net import (
     is_official_hf_origin,
     open_http_safe,
 )
+from shardbee.nostr.keys import encode_npub
 from shardbee.proxy.stream import RangeReader, VerifiedStreamer
 from shardbee.seeding import InsufficientCapacityError, SwapBusyError
 from shardbee.store import Store, TofuMismatchError
@@ -234,7 +236,26 @@ class HFProxyServer:
         try:
             _, body = await self.index.resolve_revision(pk, repo, rev)
             commit = body["revision"]
-            return rid, resolved, body, commit, (not is_commit or rev != commit), None
+            is_mutable = not is_commit or rev != commit
+            is_bridge = resolved.trust == "trusted_bridge" or resolved.source in (
+                "bridge",
+                "trusted_bridge",
+            )
+            if is_mutable and is_bridge and is_selected_hf_manifest(body):
+                msg = (
+                    f"{repo}@{rev} resolves to a selected-files mirror ({commit}), not a full "
+                    f"Hugging Face repository. Pin revision={commit!r} or run "
+                    f"shardbee pull --hf-cache {encode_npub(pk)}/{repo} --revision {commit}"
+                )
+                return (
+                    rid,
+                    None,
+                    None,
+                    None,
+                    False,
+                    _err(400, "SelectedMirrorRequiresPin", msg, commit=commit),
+                )
+            return rid, resolved, body, commit, is_mutable, None
         except PinConflictError as exc:
             return rid, None, None, None, False, web.json_response({"error": str(exc)}, status=502)
         except UnsupportedReleaseKindError as exc:

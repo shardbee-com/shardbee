@@ -14,6 +14,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
+from shardbee.catalog.downloads import SELECTED_HF_ORIGIN_LABEL
 from shardbee.catalog.indexer import (
     DATASET_FORMAT_LABELS,
     MAX_REPO_LEN,
@@ -142,6 +143,8 @@ def card_fields(src: dict[str, Any]) -> dict[str, str]:
             f"Official Magnet · {off_creator[:30].rstrip()}" if off_creator else "Official Magnet"
         )
         badge, kind = lbl, "official"
+    elif origin == "huggingface" and src.get("origin_label") == SELECTED_HF_ORIGIN_LABEL:
+        badge, kind = SELECTED_HF_ORIGIN_LABEL, "huggingface"
     else:
         badge, kind = _ORIGIN_BADGE.get(origin, ("ShardBee Native", "native"))
     npub = _clean(src.get("npub"), 96)

@@ -123,6 +123,7 @@ from shardbee.curator import (
     curator_cache_path,
     fetch_curator_docs,
     format_npub_short,
+    load_hf_include_paths_file,
     load_local_curator_cache,
     parse_pubkey_hex,
     parse_trusted_crawlers,
@@ -134,7 +135,12 @@ from shardbee.curator import (
 )
 from shardbee.curator import MAX_LICENSE_LEN as CURATOR_MAX_LICENSE_LEN
 from shardbee.daemon import ControlClient, Daemon, DaemonConfig
-from shardbee.dataset_policy import is_dataset_body, is_dataset_repo, release_eligible
+from shardbee.dataset_policy import (
+    eligible_signer_pubkeys,
+    is_dataset_body,
+    is_dataset_repo,
+    release_eligible,
+)
 from shardbee.doctor import run_doctor
 from shardbee.evm import (
     ESCROW_DEFAULT_GRACE_DAYS,
@@ -1174,6 +1180,29 @@ def _verified_bounty(
     return out
 
 
+def _manifest_relay_filters(
+    btmh: str,
+    *,
+    manifest_event_id: str = "",
+    trusted_crawlers: Iterable[str] = frozenset(),
+) -> list[dict[str, Any]]:
+    filters: list[dict[str, Any]] = []
+    if manifest_event_id:
+        filters.append({"ids": [manifest_event_id], "kinds": [KIND_MANIFEST], "limit": 1})
+    if btmh:
+        if authors := eligible_signer_pubkeys(trusted_crawlers=trusted_crawlers):
+            filters.append(
+                {
+                    "kinds": [KIND_MANIFEST],
+                    "#i": [f"btmh:{btmh}"],
+                    "authors": authors,
+                    "limit": 10,
+                }
+            )
+        filters.append({"kinds": [KIND_MANIFEST], "#i": [f"btmh:{btmh}"], "limit": 10})
+    return filters
+
+
 def _offer_eligible_in_store(
     store: Store,
     offer: dict[str, Any],
@@ -1183,25 +1212,34 @@ def _offer_eligible_in_store(
 ) -> tuple[bool, str]:
     btmh = str(offer.get("btmh") or "")
     want_dig = str(offer.get("manifest_digest") or "")
-    snap = store.get_bounty_manifest(want_dig) if want_dig else None
-    found: tuple[Event, dict[str, Any]] | None = None
-    if snap is not None and (
-        primary_torrent_entry(snap[1]).get("btmh", "") == btmh
-        and manifest_digest(snap[1]) == want_dig
+    bad_reason: str | None = None
+
+    def _matches_eligible(ev: Event, body: dict[str, Any]) -> bool:
+        nonlocal bad_reason
+        if (
+            is_ext_btv1_manifest(body)
+            or primary_torrent_entry(body).get("btmh", "") != btmh
+            or manifest_digest(body) != want_dig
+        ):
+            return False
+        ok, reason = release_eligible(body, ev.pubkey, trusted_crawlers=trusted_crawlers)
+        if not ok:
+            bad_reason = bad_reason or reason
+            return False
+        return True
+
+    if (
+        want_dig
+        and (snap := store.get_bounty_manifest(want_dig)) is not None
+        and _matches_eligible(*snap)
     ):
-        found = snap
-    if found is None and btmh and want_dig:
-        found = next(
-            (
-                (ev, b)
-                for ev, b in store.list_manifests_by_hf_or_repo(asset_type=None)
-                if primary_torrent_entry(b).get("btmh", "") == btmh
-                and manifest_digest(b) == want_dig
-            ),
-            None,
-        )
-    if found is not None:
-        return release_eligible(found[1], found[0].pubkey, trusted_crawlers=trusted_crawlers)
+        return True, "ok"
+    if btmh and want_dig:
+        for ev, body in store.list_manifests_by_hf_or_repo(asset_type=None):
+            if _matches_eligible(ev, body):
+                return True, "ok"
+    if bad_reason is not None:
+        return False, bad_reason
     if require_manifest or is_dataset_repo(offer.get("repo")):
         return False, "manifest not found locally"
     return True, "ok"
@@ -1218,47 +1256,54 @@ async def _load_manifest_and_meta(
 ) -> tuple[dict[str, Any], Any]:
     """Resolve the offer's exact manifest (snapshotted by digest), fetch via daemon BEP9/HTTP if absent, and ALWAYS verify (L14/N8/S7)."""
     btmh, want_dig = offer["btmh"], offer["manifest_digest"]
+    bad_reason: str | None = None
+    replace_snap = False
 
-    def _matches(ev_b: tuple[Event, dict[str, Any]] | None) -> tuple[Event, dict[str, Any]] | None:
-        if ev_b is None:
-            return None
-        _, b = ev_b
-        return (
-            ev_b
-            if (primary_torrent_entry(b).get("btmh", "") == btmh and manifest_digest(b) == want_dig)
-            else None
-        )
+    def _matches_eligible(ev: Event, body: dict[str, Any]) -> bool:
+        nonlocal bad_reason
+        if (
+            is_ext_btv1_manifest(body)
+            or primary_torrent_entry(body).get("btmh", "") != btmh
+            or manifest_digest(body) != want_dig
+        ):
+            return False
+        ok, reason = release_eligible(body, ev.pubkey, trusted_crawlers=trusted_crawlers)
+        if not ok:
+            bad_reason = bad_reason or reason
+            return False
+        return True
 
-    def _find() -> tuple[Event, dict[str, Any]] | None:
-        if (snap := _matches(store.get_bounty_manifest(want_dig))) is not None:
-            return snap
-        return next(
-            (
-                (ev, body)
-                for ev, body in store.list_manifests_by_hf_or_repo(asset_type=None)
-                if primary_torrent_entry(body).get("btmh", "") == btmh
-                and manifest_digest(body) == want_dig
-            ),
-            None,
-        )
+    def _find_local() -> tuple[Event, dict[str, Any]] | None:
+        nonlocal replace_snap
+        if (snap := store.get_bounty_manifest(want_dig)) is not None:
+            if _matches_eligible(*snap):
+                return snap
+            replace_snap = True
+        for ev, body in store.list_manifests_by_hf_or_repo(asset_type=None):
+            if _matches_eligible(ev, body):
+                return ev, body
+        return None
 
-    found = _find()
+    found = _find_local()
     if found is None and relays:
-        idx = Index(store)
-        async with RelayPool(relays, allow_loopback=allow_loopback) as pool:
-            for ev in await pool.query([{"kinds": [KIND_MANIFEST], "#i": [f"btmh:{btmh}"]}]):
-                with contextlib.suppress(Exception):
-                    b_in = idx.ingest_manifest(ev)
-                    if manifest_digest(b_in) == want_dig:
-                        store.save_bounty_manifest(want_dig, btmh, ev, b_in)
-        found = _find()
+        filters = _manifest_relay_filters(
+            btmh,
+            manifest_event_id=str(offer.get("manifest_event_id") or ""),
+            trusted_crawlers=trusted_crawlers,
+        )
+        if filters:
+            async with RelayPool(relays, allow_loopback=allow_loopback) as pool:
+                for ev in await pool.query(filters):
+                    with contextlib.suppress(Exception):
+                        b_in = verify_manifest_event(ev, enforce_profile_plen=not allow_loopback)
+                        if _matches_eligible(ev, b_in):
+                            found = (ev, b_in)
+                            break
     if found is None:
+        if bad_reason is not None:
+            raise ValueError(bad_reason)
         raise ValueError(f"verified manifest not found for btmh {btmh} (digest {want_dig[:12]})")
     ev_m, body = found
-    ok_ds, reason_ds = release_eligible(body, ev_m.pubkey, trusted_crawlers=trusted_crawlers)
-    if not ok_ds:
-        raise ValueError(reason_ds)
-    store.save_bounty_manifest(want_dig, btmh, ev_m, body)
     tf = body.get("torrent_file") or {}
     raw: bytes | None = None
     exact = True
@@ -1312,6 +1357,7 @@ async def _load_manifest_and_meta(
         enforce_profile_plen=not allow_loopback,
         check_torrent_sha=exact,
     )
+    store.save_bounty_manifest(want_dig, btmh, ev_m, body, replace=replace_snap)
     return body, parse_torrent(raw)
 
 
@@ -6131,6 +6177,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-size", type=int, default=None, help="Optional per-request size cap in GB"
     )
     pcur_ihf.add_argument(
+        "--files-from",
+        default=None,
+        help="Path to UTF-8 newline-delimited list of exact relative files for selective GGUF import (requires @<40-hex>)",
+    )
+    pcur_ihf.add_argument(
         "--wait",
         action="store_true",
         help="Poll shardbee:crawler:status until the import reaches a terminal state",
@@ -6155,6 +6206,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Remove dataset requests from shardbee:curator:hf-imports while keeping model requests",
     )
     pcur_cds.set_defaults(func=_cmd_curate)
+
+    pcur_csi = pcur_sub.add_parser(
+        "clear-selective-imports",
+        parents=[cur_leaf],
+        help="Remove selective requests from shardbee:curator:hf-imports while keeping other requests",
+    )
+    pcur_csi.set_defaults(func=_cmd_curate)
 
     pcur_st = pcur_sub.add_parser(
         "status", parents=[cur_leaf], help="Show crawler review, decision, HF job & budget status"
@@ -7028,14 +7086,20 @@ def _cmd_curate(a: argparse.Namespace) -> int:
             print(f"{prefix}{action}-dataset -> event={res.event.id[:12]}")
             return 0
 
-        if cmd == "clear-dataset-imports":
+        if cmd in {"clear-dataset-imports", "clear-selective-imports"}:
             kp = load_keypair(paths)
+            is_selective_clear = cmd == "clear-selective-imports"
             removed_box: list[dict[str, Any]] = []
 
-            def _mutate_clear_ds(body: dict[str, Any]) -> dict[str, Any]:
+            def _mutate_clear_imports(body: dict[str, Any]) -> dict[str, Any]:
                 kept: list[dict[str, Any]] = []
                 for r in list(body.get("requests") or ()):
-                    if is_dataset_repo(str(r.get("repo", ""))):
+                    match = (
+                        bool(r.get("include_paths"))
+                        if is_selective_clear
+                        else is_dataset_repo(str(r.get("repo", "")))
+                    )
+                    if match:
                         removed_box.append(dict(r))
                     else:
                         kept.append(r)
@@ -7046,7 +7110,7 @@ def _cmd_curate(a: argparse.Namespace) -> int:
                 rmw_curator_document(
                     kp,
                     CURATOR_HF_IMPORTS_D,
-                    _mutate_clear_ds,
+                    _mutate_clear_imports,
                     relays=relays,
                     home=home_opt,
                     init=init_doc,
@@ -7065,9 +7129,12 @@ def _cmd_curate(a: argparse.Namespace) -> int:
             if as_json:
                 return _jprint(out)
             prefix = "[dry-run] " if dry_run else ""
+            rm_kind, kept_kind = (
+                ("selective", "other") if is_selective_clear else ("dataset", "model")
+            )
             print(
-                f"{prefix}removed {len(removed_box)} dataset import request(s), "
-                f"kept {out['remaining_count']} model request(s) -> event={res.event.id[:12]}"
+                f"{prefix}removed {len(removed_box)} {rm_kind} import request(s), "
+                f"kept {out['remaining_count']} {kept_kind} request(s) -> event={res.event.id[:12]}"
             )
             return 0
 
@@ -7080,6 +7147,12 @@ def _cmd_curate(a: argparse.Namespace) -> int:
                     as_json=as_json,
                 )
             repo, revision = _curate_parse_hf_spec(a.spec)
+            raw_files_from = getattr(a, "files_from", None)
+            include_paths = (
+                load_hf_include_paths_file(raw_files_from, repo=repo, revision=revision)
+                if raw_files_from is not None
+                else None
+            )
             max_size_gb: int | None = None
             if getattr(a, "max_size", None) is not None:
                 max_size_gb = int(a.max_size)
@@ -7101,6 +7174,7 @@ def _cmd_curate(a: argparse.Namespace) -> int:
 
             # Best-effort fetch of crawler status so we can prune completed/terminal requests first if full.
             terminal_rids: set[str] = set()
+            proven_terminal: set[tuple[str, str, str]] = set()
             with contextlib.suppress(Exception):
                 st_docs, _ok, _tr = asyncio.run(
                     fetch_curator_docs(
@@ -7119,14 +7193,39 @@ def _cmd_curate(a: argparse.Namespace) -> int:
                             "skipped",
                             "failed",
                         }:
-                            terminal_rids.add(str(j["request_id"]))
+                            rid_s = str(j["request_id"])
+                            terminal_rids.add(rid_s)
+                            proven_terminal.add(
+                                (rid_s, str(j.get("repo", "")), str(j.get("revision", "")))
+                            )
 
             request_id = secrets.token_hex(8)
             now_ts = int(time.time())
 
             def _mutate_hf_imports(body: dict[str, Any]) -> dict[str, Any]:
                 reqs = list(body.get("requests") or ())
-                if len(reqs) >= MAX_HF_IMPORT_REQUESTS:
+                if len(reqs) >= MAX_HF_IMPORT_REQUESTS and include_paths is not None:
+                    need = len(reqs) - MAX_HF_IMPORT_REQUESTS + 1
+                    rotatable = [
+                        (int(r.get("requested_at", 0)), str(r.get("request_id", "")), idx)
+                        for idx, r in enumerate(reqs)
+                        if str(r.get("crawler", "")).lower() == crawler_pk.lower()
+                        and (
+                            str(r.get("request_id", "")),
+                            str(r.get("repo", "")),
+                            str(r.get("revision", "")),
+                        )
+                        in proven_terminal
+                    ]
+                    if len(rotatable) < need:
+                        raise CuratorError(
+                            f"{CURATOR_HF_IMPORTS_D} is at capacity ({len(reqs)}/{MAX_HF_IMPORT_REQUESTS}) "
+                            "with no proven terminal request for the target crawler"
+                        )
+                    rotatable.sort()
+                    drop_idxs = {idx for _, _, idx in rotatable[:need]}
+                    reqs = [r for idx, r in enumerate(reqs) if idx not in drop_idxs]
+                elif len(reqs) >= MAX_HF_IMPORT_REQUESTS:
                     # Prune oldest terminal requests first, then oldest overall to make room.
                     non_term = [
                         r for r in reqs if str(r.get("request_id", "")) not in terminal_rids
@@ -7148,6 +7247,8 @@ def _cmd_curate(a: argparse.Namespace) -> int:
                 }
                 if max_size_gb is not None:
                     entry["max_size_gb"] = max_size_gb
+                if include_paths is not None:
+                    entry["include_paths"] = include_paths
                 reqs.append(entry)
                 body["requests"] = reqs
                 return body
